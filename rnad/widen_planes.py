@@ -45,7 +45,8 @@ EXTRA_FLAGS = {"opp_hand_planes": "opp_hand", "opp_foul_planes": "opp_fouls", "k
                "king_tight_planes": "king_tight", "check_clock_planes": "check_clock",
                "checker_memo_planes": "checker_memo", "own_attack_planes": "own_attacks",
                "king_line_planes": "king_lines", "opp_count_planes": "opp_counts",
-               "exposed_planes": "exposed", "ray_hit_planes": "ray_hits", "drop_foul_planes": "drop_fouls"}
+               "exposed_planes": "exposed", "ray_hit_planes": "ray_hits", "drop_foul_planes": "drop_fouls",
+               "king_tight4_planes": "king_tight4"}
 # エラーメッセージに出すフラグの一覧
 EXTRA_FLAG_NAMES = " / ".join("--" + f.replace("_", "-") for f in EXTRA_FLAGS)
 
@@ -94,6 +95,10 @@ def add_extra_flags(ap: argparse.ArgumentParser) -> None:
                          "原因 = 打ち先に相手の駒がいる・王手を防いでいない はマスだけで決まるため）を入力に使う。v1 の歩以外の"
                          "打ち先 12枚（44〜49番・54〜59番）は読まなくなる（歩の打ち先 43番・53番は読む）。"
                          "既存の checkpoint に足すと、12枚の列の平均を今の手番・過去の手番の列へ移す")
+    ap.add_argument("--king-tight4-planes", action="store_true",
+                    help="v8: 相手玉がいうるマスの締めた版に規則 4（今の手番の反則で埋まったと分かったマスから直前の相手の1手を"
+                         "計算し直す）を足したもの（1枚）を入力に使う。v6 の締めた版（124番）と元の候補（89番）は読まなくなる。"
+                         "既存の checkpoint に足すと、元のネットが読んでいた方（124番、なければ 89番）の列の重みを移す")
     ap.add_argument("--king-line-planes", action="store_true",
                     help="v6: 自玉の筋（2枚。8方向に最初の自駒の手前までのマス / その最初の自駒で、先に自駒でないマスが"
                          "続くもの = ピンされうる駒）を入力に使う")
@@ -116,7 +121,7 @@ def widen_checkpoint(ck: dict, planes: int = NUM_PLANES_DEDUCED, extras=None) ->
     元と同じ関数のまま（足した列・新しく使う組の列は 0）。組を外す・狭める・何も変わらない指定は止める。
 
     **別のプレーンを置き換える組**（`model.REPLACES`。`king_tight` → 相手玉の候補の 89番、`drop_fouls` → v1 の歩以外の
-    打ち先 12枚）を足すときだけは同じ関数にならない: 元のプレーンの列の重み（と Adam の状態）を新しい組の列へ移し、元の
+    打ち先 12枚、`king_tight4` → 89番か 124番）を足すときだけは同じ関数にならない: 元のプレーンの列の重み（と Adam の状態）を新しい組の列へ移し、元の
     プレーンは読まなくする（`config["drop"]`）。複数の列を1列にまとめるとき（`drop_fouls`）は列の平均を移す。
     広げた直後は「元のプレーンの代わりに新しいプレーンを読む」ネットになる"""
     cfg = ck["config"]
@@ -137,10 +142,13 @@ def widen_checkpoint(ck: dict, planes: int = NUM_PLANES_DEDUCED, extras=None) ->
     fresh = list(range(old, planes)) + [i for n in added for i in range(*_span(n)) if i < old]
     # 足す組が置き換えるプレーン: (読まなくなる列の組, 代わりに読む列)。元のネットが読んでいた列だけ重みを移す
     new_drop = sorted(set(old_drop) | set(default_drop(added)))
-    moved = [(DROPPABLE_PLANES[d], EXTRA_PLANES[n][0] + k) for n in added
-             for k, d in enumerate(REPLACES.get(n, ())) if d not in old_drop]
-    moved = [([i for i in o if i < old and i not in off_before], n) for o, n in moved]
-    moved = [(o, n) for o, n in moved if o]
+    targets = {}
+    for n in added:
+        for d, k in REPLACES.get(n, ()):
+            if d not in old_drop:
+                targets.setdefault(EXTRA_PLANES[n][0] + k, []).extend(
+                    i for i in DROPPABLE_PLANES[d] if i < old and i not in off_before)
+    moved = [(sorted(set(o)), n) for n, o in sorted(targets.items()) if o]
 
     ck = dict(ck)
     nets = [n for n in NETS if n in ck]
@@ -150,8 +158,10 @@ def widen_checkpoint(ck: dict, planes: int = NUM_PLANES_DEDUCED, extras=None) ->
         sd = dict(ck[name])
         w = widen_weight(sd[STEM], planes) if planes > old else sd[STEM].clone()
         w[:, fresh] = 0
+        src = w.clone()  # 同じ列を2つの組へ移すことがある（v2 に king_tight と king_tight4 を一度に足す）ので、移す前の値から
         for o, n in moved:
-            w[:, n] = w[:, o].mean(dim=1)
+            w[:, n] = src[:, o].mean(dim=1)
+        for o, _ in moved:
             w[:, o] = 0
         sd[STEM] = w
         ck[name] = sd
@@ -171,8 +181,10 @@ def widen_checkpoint(ck: dict, planes: int = NUM_PLANES_DEDUCED, extras=None) ->
         # 勾配が来ていない出力チャネル（死んだ ReLU）は全体の平均で埋める
         fill = torch.where(mean > 0, mean, st["exp_avg_sq"][:, used_before].mean())
         sq[:, fresh] = fill.expand(-1, len(fresh), -1, -1)
+        avg0, sq0 = avg.clone(), sq.clone()
         for o, n in moved:  # 移した列は Adam の状態も一緒に移す（読まなくなった列には勾配が来ない）
-            avg[:, n], sq[:, n] = avg[:, o].mean(dim=1), sq[:, o].mean(dim=1)
+            avg[:, n], sq[:, n] = avg0[:, o].mean(dim=1), sq0[:, o].mean(dim=1)
+        for o, _ in moved:
             avg[:, o] = 0
         st["exp_avg"], st["exp_avg_sq"] = avg, sq
         opt["state"][0] = st

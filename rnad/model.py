@@ -41,8 +41,10 @@ NUM_PLANES_V7 = 150
 # （今の手番 / 過去の手番）。v1 の反則の組は打ち先を駒種7つに分けて持つが、歩以外の打ちが反則になる原因（打ち先に相手の駒が
 # いる / 王手中に王手を防いでいない）はマスだけで決まり、駒種が意味を持つのは打ち歩詰めのある歩だけ。そこで歩以外の6駒種を
 # 1枚にまとめる（tsuitate-bot の docs/rl-deepnash-design.md の v8）。組の扱いは v3 と同じで、使うネットは v1 の歩以外の
-# 打ち先 12枚を読まない（`REPLACES`）
-NUM_PLANES_V8 = 152
+# 打ち先 12枚を読まない（`REPLACES`）。もう1組は締めた相手玉の候補に規則 4（今の手番の反則で埋まったと分かったマスから
+# 直前の相手の1手を計算し直す。tsuitate-bot の `KingCandidatesTight::latest`）を足した1枚。v6 の `king_tight`（124番）は
+# 学習済みのネットが規則 1〜3 で読んでいるので変えず、別の1枚にした。使うネットは 124番と 89番を読まない
+NUM_PLANES_V8 = 153
 # 組を持てるネットのプレーン数
 EXTENDED_PLANES = (NUM_PLANES_V3, NUM_PLANES_V4, NUM_PLANES_V5, NUM_PLANES_V6, NUM_PLANES_V7, NUM_PLANES_V8)
 EXTRA_PLANES = {
@@ -68,6 +70,8 @@ EXTRA_PLANES = {
     # v8: 歩以外の打ちの反則の打ち先（今の手番 = 1 / 過去の手番 = 鮮度。v1 の駒種別の打ち先 6駒種のマスごとの最大）。
     # 歩の打ち先は v1 の 43番・53番のまま読む
     "drop_fouls": (150, 2),
+    # v8: 相手玉がいうるマス（締めた版の規則 4 込み。124番の部分集合）
+    "king_tight4": (152, 1),
 }
 # **組を使うと読まなくなるプレーン**（2026-11-23）。`king_tight`（締めた相手玉の候補）は確定事実の 89番（相手玉が
 # いうるマス）の部分集合で、締めた版がある限り 89番は相手玉の位置について新しい情報を持たない。残すと、同じ値の
@@ -78,10 +82,14 @@ EXTRA_PLANES = {
 #
 # `drop_fouls`（v8）も同じ形で、v1 の反則の組の歩以外の打ち先（今の手番 44〜49番・過去の手番 54〜59番）を読まない。
 # 読まないプレーンの名前 → プレーンの番号（複数のこともある）
-DROPPABLE_PLANES = {"king_wide": (89,), "drop_roles": tuple(range(44, 50)), "past_drop_roles": tuple(range(54, 60))}
-# 組の名前 → その組を使うと読まなくなるプレーンの名前。i 番目の名前のプレーンは、組の i 番目のプレーンが代わりに読む
-# （`widen_planes` が重みを移すときの対応。複数のプレーンを1枚にまとめるときは列の平均を移す）
-REPLACES = {"king_tight": ("king_wide",), "drop_fouls": ("drop_roles", "past_drop_roles")}
+# `king_tight4`（v8）は 124番（`king_tight_v6`。v6 の組 `king_tight` と同じプレーン）と 89番を読まない。
+# 読まないプレーンの名前 → プレーンの番号（複数のこともある）
+DROPPABLE_PLANES = {"king_wide": (89,), "drop_roles": tuple(range(44, 50)), "past_drop_roles": tuple(range(54, 60)),
+                    "king_tight_v6": (124,)}
+# 組の名前 → その組を使うと読まなくなるプレーン: (名前, 代わりに読む組の中のプレーンの番号) の列
+# （`widen_planes` が重みを移すときの対応。同じプレーンへ移す列が複数あれば、元のネットが読んでいた列の平均を移す）
+REPLACES = {"king_tight": (("king_wide", 0),), "drop_fouls": (("drop_roles", 0), ("past_drop_roles", 1)),
+            "king_tight4": (("king_wide", 0), ("king_tight_v6", 0))}
 NUM_ACTION_KINDS = 139
 
 
@@ -110,7 +118,7 @@ def normalize_extras(planes: int, extras) -> list:
 
 def default_drop(extras) -> list:
     """組 `extras` を新しく使うネットが読まなくなるプレーンの名前（`REPLACES`）"""
-    return sorted({d for n in extras or () for d in REPLACES.get(n, ())})
+    return sorted({d for n in extras or () for d, _ in REPLACES.get(n, ())})
 
 
 def normalize_drop(planes: int, drop) -> list:
