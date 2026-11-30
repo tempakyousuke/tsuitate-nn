@@ -46,7 +46,8 @@ EXTRA_FLAGS = {"opp_hand_planes": "opp_hand", "opp_foul_planes": "opp_fouls", "k
                "checker_memo_planes": "checker_memo", "own_attack_planes": "own_attacks",
                "king_line_planes": "king_lines", "opp_count_planes": "opp_counts",
                "exposed_planes": "exposed", "ray_hit_planes": "ray_hits", "drop_foul_planes": "drop_fouls",
-               "king_tight4_planes": "king_tight4", "home_knight_planes": "home_knights"}
+               "king_tight4_planes": "king_tight4", "home_knight_planes": "home_knights",
+               "opp_board_planes": "opp_board"}
 # エラーメッセージに出すフラグの一覧
 EXTRA_FLAG_NAMES = " / ".join("--" + f.replace("_", "-") for f in EXTRA_FLAGS)
 
@@ -103,6 +104,9 @@ def add_extra_flags(ap: argparse.ArgumentParser) -> None:
                     help="v8: 相手の初期配置の桂の居場所（4枚。2一の桂・8一の桂がいうる枠 {2一,1三,3三,2五,4五} / "
                          "{8一,9三,7三,8五,6五} の中のマスと、それぞれが枠を出たか自分が取ったかもしれないか〔全面〕。枠を出るには "
                          "1七・3七・5七 / 9七・7七・5七 へ跳ぶしかないので、そこが自駒で塞がっていれば枠の中にいると決まる）を入力に使う")
+    ap.add_argument("--opp-board-planes", action="store_true",
+                    help="v8: 相手の盤上の駒数の下界・上界（14枚。駒種別・全面。下界 = 保有数 − 持ち駒の上界、上界 = 保有数 − "
+                         "持ち駒の下界〔取られたら +1、相手が駒を取らない手を指したら −1〕）を入力に使う")
     ap.add_argument("--king-line-planes", action="store_true",
                     help="v6: 自玉の筋（2枚。8方向に最初の自駒の手前までのマス / その最初の自駒で、先に自駒でないマスが"
                          "続くもの = ピンされうる駒）を入力に使う")

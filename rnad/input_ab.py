@@ -40,7 +40,7 @@ V5 = f"{V4} --lost-fresh-planes --lost-role-planes --cap-role-planes --pawn-file
 V6 = (f"{V5} --king-tight-planes --check-clock-planes --checker-memo-planes --own-attack-planes "
       "--king-line-planes --opp-count-planes --exposed-planes")
 V7 = f"{V6} --ray-hit-planes"
-V8 = f"{V7} --drop-foul-planes --king-tight4-planes --home-knight-planes"
+V8 = f"{V7} --drop-foul-planes --king-tight4-planes --home-knight-planes --opp-board-planes"
 # 入力の版ごとの引数（v3 以降は組のフラグ。プレーン数は選んだ組が入る最小の版になる）
 ARMS = {"v1": "--planes 86", "v2": "--planes 91", "v3": f"--planes 91 {V3}", "v4": f"--planes 91 {V4}",
         "v5": f"--planes 91 {V5}", "v6": f"--planes 91 {V6}", "v7": f"--planes 91 {V7}",
