@@ -149,6 +149,10 @@ def widen_checkpoint(ck: dict, planes: int = NUM_PLANES_DEDUCED, extras=None) ->
                 targets.setdefault(EXTRA_PLANES[n][0] + k, []).extend(
                     i for i in DROPPABLE_PLANES[d] if i < old and i not in off_before)
     moved = [(sorted(set(o)), n) for n, o in sorted(targets.items()) if o]
+    # 広げた後のネットが読まない列。移した先がそのまま読まない列になることがある（`king_tight` を読んでいないネットに
+    # `king_tight` と `king_tight4` を一度に足すと、89番の列は 124番と 152番へ移るが、124番は `king_tight4` が読まなくする）。
+    # 読まない列の重みは 0 という約束（`pad_planes` はマスクを外して重みをそのまま写す）なので、最後に 0 にする
+    off_after = unused_planes(planes, new_extras, new_drop)
 
     ck = dict(ck)
     nets = [n for n in NETS if n in ck]
@@ -163,6 +167,7 @@ def widen_checkpoint(ck: dict, planes: int = NUM_PLANES_DEDUCED, extras=None) ->
             w[:, n] = src[:, o].mean(dim=1)
         for o, _ in moved:
             w[:, o] = 0
+        w[:, off_after] = 0
         sd[STEM] = w
         ck[name] = sd
     # Adam の状態: param の順は net.parameters() = state_dict の重みの順（BatchNorm の running 統計を除く）。
@@ -186,6 +191,7 @@ def widen_checkpoint(ck: dict, planes: int = NUM_PLANES_DEDUCED, extras=None) ->
             avg[:, n], sq[:, n] = avg0[:, o].mean(dim=1), sq0[:, o].mean(dim=1)
         for o, _ in moved:
             avg[:, o] = 0
+        avg[:, off_after] = 0
         st["exp_avg"], st["exp_avg_sq"] = avg, sq
         opt["state"][0] = st
         ck["opt"] = opt

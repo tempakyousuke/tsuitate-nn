@@ -1055,6 +1055,11 @@ def pad_planes(net, planes: int):
     wide = inference_net({"channels": cfg["channels"], "blocks": cfg["blocks"], "planes": planes, "extras": fits})
     sd = {k: v.clone() for k, v in net.state_dict().items()}
     w = sd["stem.weight"]
+    # マスクを外すので、読まない列の重みは写さない（ふつうは 0 のままだが、古い widen_planes が作った checkpoint には
+    # 読まない列に重みが残っているものがありうる。残っていると、積み直した側だけその列を読む別の関数になる）
+    off = getattr(net, "in_off", None)
+    if off is not None:
+        w = w.masked_fill(off.to(w.device), 0)
     stem = torch.zeros((w.shape[0], planes, *w.shape[2:]), dtype=w.dtype, device=w.device)
     stem[:, :w.shape[1]] = w
     sd["stem.weight"] = stem

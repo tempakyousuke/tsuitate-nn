@@ -397,6 +397,35 @@ def check_replace_drop_fouls():
     xk = x[:, :NUM_PLANES_V7].clone()
     xk[:, KING_TIGHT] = x[:, KING_TIGHT4]
     same(k7.net, k8n.net, xk, x, "king_tight → king_tight4 の移し替え")
+    # king_tight を読んでいない v2 のネットに king_tight と king_tight4 を一度に足す: 89番の列は 152番へ移り、124番は
+    # king_tight4 が読まなくするので 0 のまま（89番の写しを残さない）。残ると、マスクを外して重みを写す pad_planes
+    # （相手のネットをまとめて推論するとき）だけが 124番を読む別の関数になる
+    from rnad import pad_planes
+    v2 = rnad_learner()
+    for s_ in range(3):
+        step(v2, NUM_PLANES_DEDUCED, seed=70 + s_)
+    ck2 = v2.state_dict()
+    b8 = widen_checkpoint(ck2, NUM_PLANES_V8, ["king_tight", "king_tight4"])
+    assert b8["config"]["drop"] == ["king_tight_v6", "king_wide"]
+    off8 = unused_planes(NUM_PLANES_V8, ["king_tight", "king_tight4"])
+    assert {KING_WIDE, KING_TIGHT} <= set(off8)
+    b8n = RNaDLearner(PolicyValueNet.from_config(b8["config"]), CFG, DEV)
+    b8n.load_state_dict(b8)
+    for name in ("net", "target", "prev", "prev_"):
+        assert torch.equal(b8[name]["stem.weight"][:, KING_TIGHT4], ck2[name]["stem.weight"][:, KING_WIDE])
+        assert (b8[name]["stem.weight"][:, off8] == 0).all(), f"読まない列に重みが残った {name}"
+        same(getattr(v2, name), getattr(b8n, name), as_before(x, NUM_PLANES_DEDUCED, ["king_tight4"]), x,
+             f"一度に足した移し替え {name}")
+    assert (b8["opt"]["state"][0]["exp_avg"][:, off8] == 0).all()
+    same(b8n.net, pad_planes(b8n.net, NUM_PLANES_V8), x, x, "一度に足したネットを積み直すと別の関数になった")
+    with tempfile.TemporaryDirectory() as d:
+        path = pathlib.Path(d) / "w.bin"
+        write_weights(b8n.net.eval(), path)
+        same(b8n.net, read_weights(path).eval(), x, x, "書き出し（king_tight と king_tight4 を一度に足した）")
+    # 読まない列に重みが残った checkpoint（直す前の widen_planes が作ったもの）を積み直しても、その列は読まない
+    with torch.no_grad():
+        b8n.net.stem.weight[:, KING_TIGHT] = 1.0
+    same(b8n.net, pad_planes(b8n.net, NUM_PLANES_V8), x, x, "積み直しが読まない列の重みを写した")
     plain = rnad_learner(NUM_PLANES_V8, ["ray_hits"]).net
     assert "drop" not in plain.config and (plain.stem.weight[:, DROP_ROLES] != 0).any()
     # v7 の checkpoint（12枚を読む）に足す

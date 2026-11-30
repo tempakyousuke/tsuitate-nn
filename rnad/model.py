@@ -42,7 +42,7 @@ NUM_PLANES_V7 = 150
 # いる / 王手中に王手を防いでいない）はマスだけで決まり、駒種が意味を持つのは打ち歩詰めのある歩だけ。そこで歩以外の6駒種を
 # 1枚にまとめる（tsuitate-bot の docs/rl-deepnash-design.md の v8）。組の扱いは v3 と同じで、使うネットは v1 の歩以外の
 # 打ち先 12枚を読まない（`REPLACES`）。もう1組は締めた相手玉の候補に規則 4（今の手番の反則で埋まったと分かったマスから
-# 直前の相手の1手を計算し直す。tsuitate-bot の `KingCandidatesTight::latest`）を足した1枚。v6 の `king_tight`（124番）は
+# 直前の相手の1手を計算し直す。tsuitate-bot の `KingCandidatesTight` の規則 1〜4）を足した1枚。v6 の `king_tight`（124番）は
 # 学習済みのネットが規則 1〜3 で読んでいるので変えず、別の1枚にした。使うネットは 124番と 89番を読まない
 NUM_PLANES_V8 = 153
 # 組を持てるネットのプレーン数
