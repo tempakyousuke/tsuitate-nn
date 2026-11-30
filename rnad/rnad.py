@@ -1055,6 +1055,11 @@ def pad_planes(net, planes: int):
     wide = inference_net({"channels": cfg["channels"], "blocks": cfg["blocks"], "planes": planes, "extras": fits})
     sd = {k: v.clone() for k, v in net.state_dict().items()}
     w = sd["stem.weight"]
+    # マスクを外すので、読まない列の重みは写さない（ふつうは 0 のままだが、古い widen_planes が作った checkpoint には
+    # 読まない列に重みが残っているものがありうる。残っていると、積み直した側だけその列を読む別の関数になる）
+    off = getattr(net, "in_off", None)
+    if off is not None:
+        w = w.masked_fill(off.to(w.device), 0)
     stem = torch.zeros((w.shape[0], planes, *w.shape[2:]), dtype=w.dtype, device=w.device)
     stem[:, :w.shape[1]] = w
     sd["stem.weight"] = stem
@@ -1091,7 +1096,7 @@ class OpponentPool:
         from torch.func import functional_call, stack_module_state
         self.names = list(nets)
         self.index = {n: i for i, n in enumerate(self.names)}
-        # 入力の版（v1 = 86枚 / v2 = 91枚 / v3 = 101枚 / v4 = 102枚 / v5 = 124枚 / v6 = 142枚 / v7 = 150枚）が違う相手は、いちばん広い版にそろえてから積む
+        # 入力の版（v1 = 86枚 / v2 = 91枚 / v3 = 101枚 / v4 = 102枚 / v5 = 124枚 / v6 = 142枚 / v7 = 150枚 / v8 = 153枚）が違う相手は、いちばん広い版にそろえてから積む
         # （`pad_planes`。足した列は 0 なので同じ関数）。それまでは版が混ざると積めずに落ちていた
         planes = max(n.config["planes"] for n in nets.values())
         self.planes = planes

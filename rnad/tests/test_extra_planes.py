@@ -25,13 +25,15 @@ sys.path.insert(0, str(HERE.parent))
 from export_weights import read as read_weights  # noqa: E402
 from export_weights import write as write_weights  # noqa: E402
 from mmd import MMDLearner, make_config  # noqa: E402
-from model import (DROPPABLE_PLANES, EXTRA_PLANES, NUM_PLANES, NUM_PLANES_DEDUCED, NUM_PLANES_V3,  # noqa: E402
-                   NUM_PLANES_V4, NUM_PLANES_V5, NUM_PLANES_V6, NUM_PLANES_V7, PolicyValueNet, planes_for, unused_planes)
+from model import (DROPPABLE_PLANES, EXTRA_PLANES, REPLACES, NUM_PLANES, NUM_PLANES_DEDUCED, NUM_PLANES_V3,  # noqa: E402
+                   NUM_PLANES_V4, NUM_PLANES_V5, NUM_PLANES_V6, NUM_PLANES_V7, NUM_PLANES_V8, PolicyValueNet, planes_for,
+                   unused_planes)
 from rnad import RNaDConfig, RNaDLearner  # noqa: E402
 from widen_planes import EXTRA_FLAGS, add_extra_flags, extras_from_args, widen_checkpoint  # noqa: E402
 
 DEV = torch.device("cpu")
 CFG = RNaDConfig(eta=0.2, beta=16.0, lr=2e-4, schedule_sizes=(200,), schedule_repeats=(1,))
+V8_GROUPS = ["drop_fouls", "king_tight4"]
 V7_GROUPS = ["ray_hits"]
 V6_GROUPS = ["king_tight", "check_clock", "checker_memo", "own_attacks", "king_lines", "opp_counts", "exposed"]
 # (プレーン数, 使う組)
@@ -42,12 +44,15 @@ CHOICES = [
     (NUM_PLANES_V4, ["king_fouls", "opp_fouls", "opp_hand"]),
     (NUM_PLANES_V5, []), (NUM_PLANES_V5, ["lost_fresh"]), (NUM_PLANES_V5, ["lost_roles"]), (NUM_PLANES_V5, ["cap_roles"]),
     (NUM_PLANES_V5, ["pawn_files"]), (NUM_PLANES_V5, ["cap_roles", "king_fouls", "lost_roles", "opp_hand"]),
-    (NUM_PLANES_V5, sorted(set(EXTRA_PLANES) - set(V6_GROUPS) - set(V7_GROUPS))),
+    (NUM_PLANES_V5, sorted(set(EXTRA_PLANES) - set(V6_GROUPS) - set(V7_GROUPS) - set(V8_GROUPS))),
     (NUM_PLANES_V6, []), (NUM_PLANES_V6, ["king_tight"]), (NUM_PLANES_V6, ["check_clock", "own_attacks"]),
     (NUM_PLANES_V6, ["checker_memo", "king_lines", "opp_hand", "pawn_files"]), (NUM_PLANES_V6, ["opp_counts"]), (NUM_PLANES_V6, ["exposed"]),
-    (NUM_PLANES_V6, sorted(set(EXTRA_PLANES) - set(V7_GROUPS))),
+    (NUM_PLANES_V6, sorted(set(EXTRA_PLANES) - set(V7_GROUPS) - set(V8_GROUPS))),
     (NUM_PLANES_V7, []), (NUM_PLANES_V7, ["ray_hits"]), (NUM_PLANES_V7, ["king_tight", "ray_hits"]),
-    (NUM_PLANES_V7, sorted(EXTRA_PLANES)),
+    (NUM_PLANES_V7, sorted(set(EXTRA_PLANES) - set(V8_GROUPS))),
+    (NUM_PLANES_V8, []), (NUM_PLANES_V8, ["drop_fouls"]), (NUM_PLANES_V8, ["drop_fouls", "king_tight", "ray_hits"]),
+    (NUM_PLANES_V8, ["king_tight4"]), (NUM_PLANES_V8, ["drop_fouls", "king_tight4", "ray_hits"]),
+    (NUM_PLANES_V8, sorted(EXTRA_PLANES)),
 ]
 V5_GROUPS = ["lost_fresh", "lost_roles", "cap_roles", "pawn_files"]
 
@@ -57,15 +62,25 @@ def span(name):
     return list(range(s, s + n))
 
 
-KING_WIDE, KING_TIGHT = DROPPABLE_PLANES["king_wide"], EXTRA_PLANES["king_tight"][0]
+KING_WIDE, KING_TIGHT = DROPPABLE_PLANES["king_wide"][0], EXTRA_PLANES["king_tight"][0]
+# v1 の歩以外の打ち先（今の手番・過去の手番）と、それをまとめた v8 の 2枚
+DROP_ROLES, PAST_DROP_ROLES = list(DROPPABLE_PLANES["drop_roles"]), list(DROPPABLE_PLANES["past_drop_roles"])
+DROP_NOW = EXTRA_PLANES["drop_fouls"][0]
+KING_TIGHT4 = EXTRA_PLANES["king_tight4"][0]
 
 
 def as_before(x, old_planes, extras):
     """広げる前のネットに渡す入力: 先頭 `old_planes` 枚。`king_tight` を足したネットは元の相手玉の候補（89番）の代わりに
-    締めた候補（124番）を読むので、比べる相手の 89番には 124番の値を入れる"""
+    締めた候補（124番）を読むので、比べる相手の 89番には 124番の値を入れる。`drop_fouls` を足したネットは歩以外の
+    打ち先 6枚の列の平均を読むので、比べる相手の 6枚にはまとめたプレーンの値の 1/6 を入れる（列の和 × 1/6 = 平均）"""
     xb = x[:, :old_planes].clone()
     if "king_tight" in extras:
         xb[:, KING_WIDE] = x[:, KING_TIGHT]
+    if "king_tight4" in extras:  # 89番の列は 152番へ移る（124番も一緒に読まなくなる）
+        xb[:, KING_WIDE] = x[:, KING_TIGHT4]
+    if "drop_fouls" in extras:
+        for k, roles in enumerate((DROP_ROLES, PAST_DROP_ROLES)):
+            xb[:, roles] = x[:, DROP_NOW + k:DROP_NOW + k + 1] / len(roles)
     return xb
 
 
@@ -96,7 +111,7 @@ def same(a, b, x_a, x_b, what):
 
 def check_layout():
     spans = sorted(EXTRA_PLANES.values())
-    assert spans[0][0] == NUM_PLANES_DEDUCED and sum(n for _, n in spans) == NUM_PLANES_V7 - NUM_PLANES_DEDUCED
+    assert spans[0][0] == NUM_PLANES_DEDUCED and sum(n for _, n in spans) == NUM_PLANES_V8 - NUM_PLANES_DEDUCED
     for (s, n), (t, _) in zip(spans, spans[1:]):
         assert s + n == t, "組は隙間なく並ぶ"
     assert planes_for([]) == NUM_PLANES_DEDUCED
@@ -108,7 +123,13 @@ def check_layout():
         assert planes_for([name]) == planes_for([name, "pawn_files"]) == NUM_PLANES_V6, name
     for name in V7_GROUPS:
         assert planes_for([name]) == planes_for([name, "exposed"]) == NUM_PLANES_V7, name
-    assert sorted(V5_GROUPS + V6_GROUPS + V7_GROUPS + ["opp_hand", "opp_fouls", "king_fouls"]) == sorted(EXTRA_PLANES)
+    for name in V8_GROUPS:
+        assert planes_for([name]) == planes_for([name, "ray_hits"]) == NUM_PLANES_V8, name
+    assert sorted(V5_GROUPS + V6_GROUPS + V7_GROUPS + V8_GROUPS + ["opp_hand", "opp_fouls", "king_fouls"]) \
+        == sorted(EXTRA_PLANES)
+    # 置き換える組の名前とプレーンの対応: i 番目の名前は組の i 番目のプレーンが代わりに読む
+    for name, drops in REPLACES.items():
+        assert all(d in DROPPABLE_PLANES and 0 <= k < EXTRA_PLANES[name][1] for d, k in drops), name
     # フラグは組の全部を1つずつ指し、フラグから組の名前が取れる
     assert sorted(EXTRA_FLAGS.values()) == sorted(EXTRA_PLANES)
     ap = argparse.ArgumentParser()
@@ -123,7 +144,8 @@ def check_layout():
         return
     assert tsuitate_rl.NUM_PLANES_V3 == NUM_PLANES_V3 and tsuitate_rl.NUM_PLANES_V4 == NUM_PLANES_V4
     assert tsuitate_rl.NUM_PLANES_V5 == NUM_PLANES_V5 and tsuitate_rl.NUM_PLANES_V6 == NUM_PLANES_V6
-    assert tsuitate_rl.NUM_PLANES_V7 == NUM_PLANES_V7
+    assert tsuitate_rl.NUM_PLANES_V7 == NUM_PLANES_V7 and tsuitate_rl.NUM_PLANES_V8 == NUM_PLANES_V8
+    assert [list(g) for g in tsuitate_rl.DROP_ROLE_PLANES] == [DROP_ROLES, PAST_DROP_ROLES], tsuitate_rl.DROP_ROLE_PLANES
     assert dict(tsuitate_rl.EXTRA_PLANE_GROUPS) == {k: tuple(v) for k, v in EXTRA_PLANES.items()}, \
         (tsuitate_rl.EXTRA_PLANE_GROUPS, EXTRA_PLANES)
 
@@ -151,6 +173,8 @@ def check_mask():
         lr.opt.step()
         assert (net.stem.weight[:, off] == 0).all(), what
         for name in extras:
+            if set(span(name)) <= set(off):  # 別の組に置き換えられて読まない組（king_tight4 と一緒の king_tight）
+                continue
             assert g[:, span(name)].abs().sum() > 0, f"{what}: 使う組 {name} に勾配が来ない"
     # v1・v2 は組を持てない・後の版の組は前の版のネットに入らない・知らない組は止める
     for bad in ((NUM_PLANES_DEDUCED, ["opp_hand"]), (NUM_PLANES_V3, ["king_fouls"]), (NUM_PLANES_V3, ["nope"]),
@@ -180,8 +204,10 @@ def check_widen_rnad():
         st = other.opt.state_dict()["state"][0]
         assert st["exp_avg_sq"].shape[1] == planes
         assert (st["exp_avg_sq"][:, NUM_PLANES_DEDUCED:] > 0).all()
-        # 足した列の 1次モーメントは 0 から。締めた相手玉の候補だけは元の候補の列から移したもの
-        zero = [i for i in range(NUM_PLANES_DEDUCED, planes) if not ("king_tight" in extras and i == KING_TIGHT)]
+        # 足した列の 1次モーメントは 0 から。締めた相手玉の候補・まとめた打ちの反則だけは元の列から移したもの
+        moved = (([KING_TIGHT] if "king_tight" in extras else []) + ([DROP_NOW, DROP_NOW + 1] if "drop_fouls" in extras else [])
+                 + ([KING_TIGHT4] if "king_tight4" in extras else []))
+        zero = [i for i in range(NUM_PLANES_DEDUCED, planes) if i not in moved]
         assert (st["exp_avg"][:, zero] == 0).all()
         step(other, planes, seed=2)
 
@@ -288,7 +314,7 @@ def check_replace():
     plain = rnad_learner(NUM_PLANES_V6, ["check_clock"]).net
     assert "drop" not in plain.config and KING_WIDE not in unused_planes(NUM_PLANES_V6, ["check_clock"])
     assert (plain.stem.weight[:, KING_WIDE] != 0).any()
-    every = PolicyValueNet(8, 1, NUM_PLANES_V7, sorted(EXTRA_PLANES), drop=())
+    every = PolicyValueNet(8, 1, NUM_PLANES_V8, sorted(EXTRA_PLANES), drop=())
     assert "drop" not in every.config and every.in_off is None
     # 89番を読む v5 のネットを 136枚へ積み直しても（相手のネットをまとめて推論するとき）、89番を読んだまま
     old = rnad_learner(NUM_PLANES_V5, ["opp_hand", "pawn_files"])
@@ -334,6 +360,107 @@ def check_replace():
     same(other.net, back, y, y, "書き出し（king_tight）")
 
 
+def check_replace_drop_fouls():
+    """歩以外の打ちの反則をまとめた組（drop_fouls、v8）は、v1 の歩以外の打ち先 12枚の代わりに読む:
+    - 組を選んで作ったネットは 12枚を読まない（歩の打ち先 43番・53番は読む）。選ばないネット・drop を空にしたネットは読む
+    - 既存の checkpoint に足すと、今の手番・過去の手番それぞれ 6列の平均を 150番・151番へ移す（Adam の状態も）
+    - 書き出した重みは 12枚の列が 0 で、ヘッダに drop が残る"""
+    pawn = [DROP_ROLES[0] - 1, PAST_DROP_ROLES[0] - 1]
+    torch.manual_seed(8)
+    x = torch.rand(8, NUM_PLANES_V8, 9, 9)
+    y = x.clone()
+    y[:, DROP_ROLES + PAST_DROP_ROLES] = torch.rand(8, 12, 9, 9) * 3
+    z = x.clone()
+    z[:, pawn] = torch.rand(8, 2, 9, 9) * 3
+    merged = rnad_learner(NUM_PLANES_V8, ["drop_fouls"]).net
+    assert merged.config["drop"] == ["drop_roles", "past_drop_roles"]
+    off = unused_planes(NUM_PLANES_V8, ["drop_fouls"])
+    assert set(DROP_ROLES + PAST_DROP_ROLES) <= set(off) and not set(pawn) & set(off)
+    assert (merged.stem.weight[:, DROP_ROLES + PAST_DROP_ROLES] == 0).all()
+    same(merged, merged, x, y, "drop_fouls のネットが歩以外の打ち先を読んだ")
+    with torch.no_grad():
+        assert not torch.allclose(merged.eval()(x)[0], merged(z)[0]), "歩の打ち先を読んでいない"
+    # king_tight と一緒に選ぶと両方読まない
+    both = PolicyValueNet(8, 1, NUM_PLANES_V8, ["drop_fouls", "king_tight"])
+    assert both.config["drop"] == ["drop_roles", "king_wide", "past_drop_roles"]
+    four = PolicyValueNet(8, 1, NUM_PLANES_V8, ["king_tight4"])
+    assert four.config["drop"] == ["king_tight_v6", "king_wide"]
+    assert {KING_WIDE, KING_TIGHT} <= set(unused_planes(NUM_PLANES_V8, ["king_tight4"]))
+    # king_tight を読んでいた v7 のネットに king_tight4 を足すと、124番の列が 152番へ移る
+    k7 = rnad_learner(NUM_PLANES_V7, ["king_tight"])
+    k8 = widen_checkpoint(k7.state_dict(), NUM_PLANES_V8, ["king_tight", "king_tight4"])
+    assert k8["config"]["drop"] == ["king_tight_v6", "king_wide"]
+    assert torch.equal(k8["net"]["stem.weight"][:, KING_TIGHT4], k7.net.stem.weight[:, KING_TIGHT])
+    assert (k8["net"]["stem.weight"][:, [KING_WIDE, KING_TIGHT]] == 0).all()
+    k8n = RNaDLearner(PolicyValueNet.from_config(k8["config"]), CFG, DEV)
+    k8n.load_state_dict(k8)
+    xk = x[:, :NUM_PLANES_V7].clone()
+    xk[:, KING_TIGHT] = x[:, KING_TIGHT4]
+    same(k7.net, k8n.net, xk, x, "king_tight → king_tight4 の移し替え")
+    # king_tight を読んでいない v2 のネットに king_tight と king_tight4 を一度に足す: 89番の列は 152番へ移り、124番は
+    # king_tight4 が読まなくするので 0 のまま（89番の写しを残さない）。残ると、マスクを外して重みを写す pad_planes
+    # （相手のネットをまとめて推論するとき）だけが 124番を読む別の関数になる
+    from rnad import pad_planes
+    v2 = rnad_learner()
+    for s_ in range(3):
+        step(v2, NUM_PLANES_DEDUCED, seed=70 + s_)
+    ck2 = v2.state_dict()
+    b8 = widen_checkpoint(ck2, NUM_PLANES_V8, ["king_tight", "king_tight4"])
+    assert b8["config"]["drop"] == ["king_tight_v6", "king_wide"]
+    off8 = unused_planes(NUM_PLANES_V8, ["king_tight", "king_tight4"])
+    assert {KING_WIDE, KING_TIGHT} <= set(off8)
+    b8n = RNaDLearner(PolicyValueNet.from_config(b8["config"]), CFG, DEV)
+    b8n.load_state_dict(b8)
+    for name in ("net", "target", "prev", "prev_"):
+        assert torch.equal(b8[name]["stem.weight"][:, KING_TIGHT4], ck2[name]["stem.weight"][:, KING_WIDE])
+        assert (b8[name]["stem.weight"][:, off8] == 0).all(), f"読まない列に重みが残った {name}"
+        same(getattr(v2, name), getattr(b8n, name), as_before(x, NUM_PLANES_DEDUCED, ["king_tight4"]), x,
+             f"一度に足した移し替え {name}")
+    assert (b8["opt"]["state"][0]["exp_avg"][:, off8] == 0).all()
+    same(b8n.net, pad_planes(b8n.net, NUM_PLANES_V8), x, x, "一度に足したネットを積み直すと別の関数になった")
+    with tempfile.TemporaryDirectory() as d:
+        path = pathlib.Path(d) / "w.bin"
+        write_weights(b8n.net.eval(), path)
+        same(b8n.net, read_weights(path).eval(), x, x, "書き出し（king_tight と king_tight4 を一度に足した）")
+    # 読まない列に重みが残った checkpoint（直す前の widen_planes が作ったもの）を積み直しても、その列は読まない
+    with torch.no_grad():
+        b8n.net.stem.weight[:, KING_TIGHT] = 1.0
+    same(b8n.net, pad_planes(b8n.net, NUM_PLANES_V8), x, x, "積み直しが読まない列の重みを写した")
+    plain = rnad_learner(NUM_PLANES_V8, ["ray_hits"]).net
+    assert "drop" not in plain.config and (plain.stem.weight[:, DROP_ROLES] != 0).any()
+    # v7 の checkpoint（12枚を読む）に足す
+    old = rnad_learner(NUM_PLANES_V7, ["king_tight", "ray_hits"])
+    for s_ in range(3):
+        step(old, NUM_PLANES_V7, seed=50 + s_)
+    ck = old.state_dict()
+    wide = widen_checkpoint(ck, NUM_PLANES_V8, ["drop_fouls", "king_tight", "ray_hits"])
+    assert wide["config"]["drop"] == ["drop_roles", "king_wide", "past_drop_roles"]
+    other = RNaDLearner(PolicyValueNet.from_config(wide["config"]), CFG, DEV)
+    other.load_state_dict(wide)
+    for name in ("net", "target", "prev", "prev_"):
+        a, b = getattr(old, name), getattr(other, name)
+        same(a, b, as_before(x, NUM_PLANES_V7, ["drop_fouls"]), x, f"移し替え {name}")
+        same(b, b, x, y, f"移し替えた後も歩以外の打ち先を読んでいる {name}")
+        w0, w1 = ck[name]["stem.weight"], wide[name]["stem.weight"]
+        for k, roles in enumerate((DROP_ROLES, PAST_DROP_ROLES)):
+            assert torch.allclose(w1[:, DROP_NOW + k], w0[:, roles].mean(dim=1))
+            assert (w1[:, roles] == 0).all()
+        assert torch.equal(w1[:, pawn], w0[:, pawn]), "歩の打ち先の列が変わった"
+    st0, st1 = ck["opt"]["state"][0], wide["opt"]["state"][0]
+    for k, roles in enumerate((DROP_ROLES, PAST_DROP_ROLES)):
+        assert torch.allclose(st1["exp_avg_sq"][:, DROP_NOW + k], st0["exp_avg_sq"][:, roles].mean(dim=1))
+        assert (st1["exp_avg"][:, roles] == 0).all()
+    step(other, NUM_PLANES_V8, seed=60)
+    assert (other.net.stem.weight[:, DROP_ROLES + PAST_DROP_ROLES] == 0).all(), "読まない列が動いた"
+    with tempfile.TemporaryDirectory() as d:
+        path = pathlib.Path(d) / "w.bin"
+        write_weights(other.net.eval(), path)
+        back = read_weights(path).eval()
+    assert back.config["drop"] == ["drop_roles", "king_wide", "past_drop_roles"]
+    assert (back.stem.weight[:, DROP_ROLES + PAST_DROP_ROLES] == 0).all()
+    same(other.net, back, y, y, "書き出し（drop_fouls）")
+
+
 def check_with_extras():
     try:
         import train_rnad
@@ -369,7 +496,8 @@ def check_with_extras():
             raise AssertionError(f"{c['config']} → {want} を受け付けた")
     for extras, planes in ((["opp_hand"], NUM_PLANES_V3), (["king_fouls"], NUM_PLANES_V4),
                            (["lost_fresh"], NUM_PLANES_V5), (["king_tight"], NUM_PLANES_V6),
-                           (["ray_hits"], NUM_PLANES_V7), (sorted(EXTRA_PLANES), NUM_PLANES_V7)):
+                           (["ray_hits"], NUM_PLANES_V7), (["drop_fouls"], NUM_PLANES_V8), (["king_tight4"], NUM_PLANES_V8),
+                           (sorted(EXTRA_PLANES), NUM_PLANES_V8)):
         net = train_rnad.load_net("none", 8, 1, extras=extras)
         assert net.config["planes"] == planes and net.config["extras"] == extras
 
@@ -378,6 +506,7 @@ def main():
     check_layout()
     check_mask()
     check_replace()
+    check_replace_drop_fouls()
     check_widen_rnad()
     check_widen_mmd()
     check_add_later()
