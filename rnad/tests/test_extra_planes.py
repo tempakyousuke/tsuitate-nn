@@ -33,7 +33,7 @@ from widen_planes import EXTRA_FLAGS, add_extra_flags, extras_from_args, widen_c
 
 DEV = torch.device("cpu")
 CFG = RNaDConfig(eta=0.2, beta=16.0, lr=2e-4, schedule_sizes=(200,), schedule_repeats=(1,))
-V8_GROUPS = ["drop_fouls", "king_tight4"]
+V8_GROUPS = ["drop_fouls", "king_tight4", "home_knights"]
 V7_GROUPS = ["ray_hits"]
 V6_GROUPS = ["king_tight", "check_clock", "checker_memo", "own_attacks", "king_lines", "opp_counts", "exposed"]
 # (プレーン数, 使う組)
@@ -52,6 +52,7 @@ CHOICES = [
     (NUM_PLANES_V7, sorted(set(EXTRA_PLANES) - set(V8_GROUPS))),
     (NUM_PLANES_V8, []), (NUM_PLANES_V8, ["drop_fouls"]), (NUM_PLANES_V8, ["drop_fouls", "king_tight", "ray_hits"]),
     (NUM_PLANES_V8, ["king_tight4"]), (NUM_PLANES_V8, ["drop_fouls", "king_tight4", "ray_hits"]),
+    (NUM_PLANES_V8, ["home_knights"]),
     (NUM_PLANES_V8, sorted(EXTRA_PLANES)),
 ]
 V5_GROUPS = ["lost_fresh", "lost_roles", "cap_roles", "pawn_files"]
@@ -497,6 +498,7 @@ def check_with_extras():
     for extras, planes in ((["opp_hand"], NUM_PLANES_V3), (["king_fouls"], NUM_PLANES_V4),
                            (["lost_fresh"], NUM_PLANES_V5), (["king_tight"], NUM_PLANES_V6),
                            (["ray_hits"], NUM_PLANES_V7), (["drop_fouls"], NUM_PLANES_V8), (["king_tight4"], NUM_PLANES_V8),
+                           (["home_knights"], NUM_PLANES_V8),
                            (sorted(EXTRA_PLANES), NUM_PLANES_V8)):
         net = train_rnad.load_net("none", 8, 1, extras=extras)
         assert net.config["planes"] == planes and net.config["extras"] == extras
