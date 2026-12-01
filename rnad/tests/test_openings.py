@@ -58,6 +58,11 @@ def check_book(tmp):
         by_cat[c] = by_cat.get(c, 0.0) + w
     assert by_cat == {"居飛車": 1.0, "振り飛車": 1.0}, by_cat
     assert openings.load_book(write_book(tmp), "line").weights == [1.0] * 4
+    # uniform はラインの weight を見ない（0 のラインだけは外したまま）。line は weight を掛ける
+    weighted = {"lines": [dict(l, weight=w) for l, w in zip(BOOK["lines"], [3.0, 0.5, 0.0, 2.0])]}
+    (tmp / "weighted.json").write_text(json.dumps(weighted, ensure_ascii=False))
+    assert openings.load_book(tmp / "weighted.json", "line").weights == [3.0, 0.5, 0.0, 2.0]
+    assert openings.load_book(tmp / "weighted.json", "uniform").weights == [1.0, 1.0, 0.0, 1.0]
     sub = book.subset("振り飛車")
     assert len(sub.lines) == 3 and sub.weights == [1.0] * 3 and sub.sha256 == book.sha256
     assert openings.parse_len("") is None and openings.parse_len("2:5") == (2, 5) and openings.parse_len("3") == (3, 3)

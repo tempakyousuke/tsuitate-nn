@@ -320,8 +320,9 @@ def main() -> None:
     ap.add_argument("--open-len", default="",
                     help="強制する手数の範囲 'LO:HI'（局ごとに一様に引く。空 = ラインを切った後の最後まで）。"
                          "どれも駒がぶつかった時点（どちらかの駒取り・王手）で止める")
-    ap.add_argument("--open-weight", choices=["category", "line"], default="category",
-                    help="ラインの選び方（category = 系統ごとに同じ確率 / line = ラインごとに一様）")
+    ap.add_argument("--open-weight", choices=["category", "line", "uniform"], default="category",
+                    help="ラインの選び方（category = 系統ごとに同じ確率 / line = ラインごとに一様。どちらもラインの "
+                         "weight を掛ける / uniform = 系統も weight も見ず全ラインを同じ確率）")
     ap.add_argument("--league-open-p", type=float, default=0.0,
                     help="リーグの局（相手を固定した局）で、--league-open-sides の側の序盤を --open-book のラインから指させる"
                          "確率（0 = しない。自己対局の局の --open-p とは別）。定跡に従う相手を搾取する学習なら 1.0・opponent"

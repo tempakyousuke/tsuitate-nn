@@ -41,7 +41,8 @@ class Book:
 
 def load_book(path, weight="category"):
     """`weight`: category = 系統ごとに同じ重み（系統の中は一様。ラインの数の多い系統に寄らない）/
-    line = ラインごとに一様。どちらもラインに "weight" があればそれを掛ける"""
+    line = ラインごとに一様。どちらもラインに "weight" があればそれを掛ける /
+    uniform = 系統も "weight" も見ず全ラインを同じ確率（"weight" が 0 のラインだけは外したまま）"""
     raw = pathlib.Path(path).read_bytes()
     try:
         data = json.loads(raw)
@@ -66,8 +67,10 @@ def load_book(path, weight="category"):
         weights = [w / count[c] for w, c in zip(base, cats)]
     elif weight == "line":
         weights = base
+    elif weight == "uniform":
+        weights = [1.0 if w > 0 else 0.0 for w in base]
     else:
-        raise ValueError(f"weight は category / line（{weight}）")
+        raise ValueError(f"weight は category / line / uniform（{weight}）")
     return Book(moves, weights, cats, names, hashlib.sha256(raw).hexdigest())
 
 
