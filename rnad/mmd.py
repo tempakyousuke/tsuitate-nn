@@ -24,6 +24,7 @@
     pol   = −Σ w·is·min(A·r, A·clip(r, 1 − ε, 1 + ε)) / m_pol
     kl    = Σ w·KL(π_θ ‖ c) / m_pol、mag = Σ w·KL(π_θ ‖ ρ) / m_pol、lv = Σ w_v·(v − G_td)² / m_val
     loss  = pol_scale·pol + α_t·mag + vf·lv + kl_coef·kl
+          (+ w_d·Σ_d [KL(π_θ ‖ π_教師) + distill_vf·(v − v_教師)²] / m_dis   ← オンポリシー蒸留。`distill` > 0 のときだけ)
 
 磁石 ρ は既定で**ターゲット（現在のネットの EMA）= 動く磁石**、温度は 0.05 固定（MMD 論文 H.5 の形。R-NaD の段階ごとの正則化方策の
 差し替えを滑らかにしたもの）。設計の初版の「始めたときの方策と一様の混合を固定の磁石にし、温度を t で下げる」形（`preset="mixinit"`）は、
@@ -126,6 +127,24 @@ class MMDConfig:
     # （`aux_class` と同じ行・重み）。報酬・方策の目的は変えない。batch には `collect(king_escape=True)` の
     # `king_escape` が要る
     aux_escape: float = 0.0
+    # オンポリシー蒸留（2026-12-01。`--distill-teacher`）: 学習するネットが自分で集めた batch の局面（= 学習側が実際に
+    # 行き着いた局面）で、固定した教師のネット（`MMDLearner.set_teacher`）の方策へ逆KL（KL(π_θ ‖ π_教師)、合法手の上）、
+    # 価値へ二乗誤差で寄せる。損失に足すのは distill_w × (KL + distill_vf × (v − v_教師)²) の蒸留の行の平均で、
+    # 強化学習の項（方策・磁石・価値・補助ヘッド）はそのまま残す。0 = 使わない（従来と同じ。教師を読まない）。
+    # 教師と学習するネットは同じ観測を読む（観測は版を重ねても後ろに足すだけなので、プレーンの少ない教師は先頭だけを読む
+    # = `PolicyValueNet.trunk`）。入力を増やした・ネットを大きくした新しいネットを、今の強いネットの強さまで早く立ち上げる用
+    distill: float = 0.0
+    # 価値の二乗誤差に掛ける倍率（方策の KL に対して）
+    distill_vf: float = 1.0
+    # 蒸留に使う行の割合（全行から一様に引く。重み 1）。1 = 全行。方策の行の選び方（filter）とは別に引く
+    # （pps の行は |A| に偏るので、学習側が訪れた局面の分布を保つため）
+    distill_rows: float = 1.0
+    # 蒸留の重みの減らし方 (始め, 終わり): 蒸留を始めてからの更新回数が「始め」までは distill、「終わり」で 0 になるよう
+    # 線形に下げる（以後 0 = 通常の強化学習。重みが 0 の更新は教師を通さない）。(0, 0) = 下げない。
+    # 価値だけを合わせる始めの更新（value_warmup）は蒸留しないので数えない（`MMDLearner.distill_start`）
+    distill_decay: tuple = (0, 0)
+    # 教師の重みの sha256（先頭16桁）。再開で別の教師を黙って使わないための印（train_rnad.py が入れる）
+    distill_teacher: str = ""
 
 
 # 玉の逃げ場の補助ヘッドの手数帯別の集計の区切り（受理手の数。ログの `acc_escape_p<下限>` / `escape_pos_p<下限>`）。
@@ -243,6 +262,15 @@ def parse_config(cfg: MMDConfig) -> dict:
         raise ValueError("magnet_avg は動く磁石（target / mix:target,<ε>）と一緒に使う")
     if cfg.prox_cap < 1.0 or cfg.clip <= 0 or cfg.max_grad_norm < 0:
         raise ValueError("prox_cap ≥ 1、clip > 0、max_grad_norm ≥ 0 にする")
+    if cfg.distill < 0 or cfg.distill_vf < 0:
+        raise ValueError("distill・distill_vf は 0 以上")
+    if not 0.0 < cfg.distill_rows <= 1.0:
+        raise ValueError("distill_rows は 0 < 割合 ≤ 1")
+    if len(cfg.distill_decay) != 2:
+        raise ValueError("distill_decay は (始め, 終わり) の2つ")
+    d0, d1 = cfg.distill_decay
+    if d0 < 0 or d1 < 0 or (d1 > 0 and d0 >= d1) or (d1 == 0 and d0 != 0):
+        raise ValueError(f"distill_decay {tuple(cfg.distill_decay)}: 0 ≤ 始め < 終わり（下げないなら (0, 0)）")
     return {"filter": filt, "value_rows": vrows, "magnet": mag}
 
 
@@ -446,7 +474,9 @@ REMAIN_BANDS = (0, 10, 40, 80, 10_000)
 # _chunk_loss の stats の長さ（0〜10 は帯に分けない項目、11 以降は玉の逃げ場の手数帯別の
 # [正解率の分子, 「動ける」の割合の分子, 分母] × 帯の数。3つとも同じ行・同じ重み = 数えるマスのある価値の行の wv）
 _ESC0 = 11
-_NSTATS = _ESC0 + 3 * len(ESCAPE_PLY_BANDS)
+# 蒸留の和 [KL(π_θ ‖ π_教師), (v − v_教師)², 最善手が教師と一致, 蒸留の行の数]（行の和。ログで行の数で割る）
+_DIS0 = _ESC0 + 3 * len(ESCAPE_PLY_BANDS)
+_NSTATS = _DIS0 + 4
 
 
 def escape_ply_band(ply: torch.Tensor) -> torch.Tensor:
@@ -508,6 +538,37 @@ class MMDLearner:
         self.aux_opt = None
         self.aux_esc = None
         self.aux_esc_opt = None
+        # オンポリシー蒸留の教師（`set_teacher`。checkpoint には入れない = 再開ごとにファイルから読む）と、蒸留を始めた更新回数
+        # （None = mmd_t0。途中の再開で蒸留を入れたときだけその時点の値を持つ）
+        self.teacher = None
+        self.distill_t0 = None
+
+    def set_teacher(self, net):
+        """オンポリシー蒸留の教師（固定。勾配なし）。観測のプレーンは学習するネット以下であること（先頭を読む）"""
+        if net.config["planes"] > self.net.config["planes"]:
+            raise ValueError(f"教師の入力（{net.config['planes']}枚）が学習するネット（{self.net.config['planes']}枚）より多い。"
+                             "観測は学習するネットの版で作るので、教師はその先頭しか読めない")
+        self.teacher = net.to(self.device).eval()
+        self.teacher.requires_grad_(False)
+
+    def distill_start(self):
+        """蒸留が実際に始まる更新回数（予定の起点）。価値だけを合わせる始めの更新（`value_warmup`）は蒸留しないので、
+        その後から数える（数えないと、warmup が予定の終わりより長い run で蒸留が一度も動かない）"""
+        warm_end = self.mmd_t0 + self.cfg.value_warmup
+        return warm_end if self.distill_t0 is None else max(self.distill_t0, warm_end)
+
+    def distill_weight(self, step=None):
+        """その更新の蒸留の重み（`distill_decay` の予定）"""
+        cfg = self.cfg
+        if cfg.distill <= 0:
+            return 0.0
+        s = (self.step_count if step is None else step) - self.distill_start()
+        a, b = cfg.distill_decay
+        if b <= 0 or s <= a:
+            return cfg.distill
+        if s >= b:
+            return 0.0
+        return cfg.distill * (b - s) / (b - a)
 
     def _fwd(self, fn):
         return R.compiled(fn, self.compile, self.cfg.chunk)
@@ -589,6 +650,14 @@ class MMDLearner:
                                  "MOVE_CLASS_NAMES と model.NUM_MOVE_CLASSES を合わせる")
             for g in self.aux_opt.param_groups:
                 g["lr"] = lr
+        w_d = 0.0 if value_only else self.distill_weight()
+        if w_d > 0 and self.teacher is None:
+            raise ValueError("distill > 0 には教師が要る（MMDLearner.set_teacher）")
+        if w_d > 0 and cfg.distill_vf > 0 and reward_scale != 1.0:
+            # 教師の価値がどの報酬の単位か（整形・ボーナスつきで学習したか）は重みからは分からず、学習するネットの価値の
+            # 目標も整形込みになるので、教師の価値へ寄せると目標が食い違う。方策だけの蒸留（distill_vf 0）は使える
+            raise ValueError(f"価値の蒸留（distill_vf > 0）は reward_scale 1 のときだけ（今は {reward_scale}。"
+                             "報酬の整形・ボーナスと一緒に使うなら distill_vf を 0 にする）")
         use_esc = cfg.aux_escape > 0 and not value_only
         if cfg.aux_escape > 0:
             if "king_escape" not in batch or "escape_ply" not in batch:  # 更新を始める前に止める
@@ -622,7 +691,12 @@ class MMDLearner:
             if parsed["filter"][0] == "quantile" and cfg.filt_window > 1:
                 self.filt_hist = (self.filt_hist + [adv.abs()])[-(cfg.filt_window - 1):]
 
-        st, capped = self.prepare(batch, adv, g_td, v_act, keep_p, wp, keep_v, wv, value_only)
+        keep_d = None
+        if w_d > 0:
+            # 蒸留の行は全行から一様に（割合 1 なら乱数を消費しない）
+            keep_d = (torch.ones(n, dtype=torch.bool) if cfg.distill_rows >= 1.0
+                      else torch.rand(n, generator=self.gen) < cfg.distill_rows)
+        st, capped = self.prepare(batch, adv, g_td, v_act, keep_p, wp, keep_v, wv, value_only, keep_d=keep_d)
         t_prox = time.time()
 
         # k 歩: 行を無作為に並べて k 等分し、ミニバッチごとにチャンクで逆伝播して勾配を足してから1歩
@@ -636,6 +710,7 @@ class MMDLearner:
                     continue
                 m_pol = max(int((st.wp_cpu[mb] > 0).sum()), 1)
                 m_val = max(int((st.wv_cpu[mb] > 0).sum()), 1)
+                m_dis = max(int((st.wd_cpu[mb] > 0).sum()), 1) if keep_d is not None else 1
                 self.opt.zero_grad(set_to_none=True)
                 if use_aux:
                     self.aux_opt.zero_grad(set_to_none=True)
@@ -645,7 +720,7 @@ class MMDLearner:
                 for j in range(0, len(mb), cfg.chunk):
                     rows = mb[j:j + cfg.chunk]
                     loss, stats = self._chunk_loss(st, rows, m_pol, m_val, temp, value_only,
-                                                   first=(ratio_dev_first is None))
+                                                   first=(ratio_dev_first is None), m_dis=m_dis, w_d=w_d)
                     loss.backward()
                     acc += stats
                 gn = torch.nn.utils.clip_grad_norm_(params, cfg.max_grad_norm if cfg.max_grad_norm > 0 else math.inf)
@@ -680,6 +755,8 @@ class MMDLearner:
                "rows_kept": int(keep_p.sum()), "rows_val": int(keep_v.sum()), "rows_union": len(st.U),
                "keep_rate": float(keep_p.float().mean()), "w_max": float(wp.max()) if n else 0.0,
                "prox_is_capped": capped, "adv_std_raw": adv_std, **sel_info}
+        if cfg.distill > 0:
+            out["distill_w"] = w_d
         if step_stats:
             ss = torch.stack(step_stats).cpu().double()
             gn = torch.stack(gnorms).cpu().double()
@@ -703,7 +780,7 @@ class MMDLearner:
                 # 正解率と「動ける」の割合（全部「動ける」と答えたときの正解率 = 比べる基準）は、どちらも
                 # 「行ごとの数えるマスの平均」を、数えるマスのある価値の行の wv で重みづけた平均（全ミニバッチの和の比）。
                 # 同じ行・同じ重みなので差をそのまま読める。数えるマスの無い行は分母にも入れない
-                bs = ss[:, _ESC0:].sum(0).reshape(len(ESCAPE_PLY_BANDS), 3)
+                bs = ss[:, _ESC0:_DIS0].sum(0).reshape(len(ESCAPE_PLY_BANDS), 3)
                 den_all = float(bs[:, 2].sum())
                 out["acc_escape"] = float(bs[:, 0].sum()) / den_all if den_all > 0 else 0.0
                 out["escape_pos"] = float(bs[:, 1].sum()) / den_all if den_all > 0 else 0.0
@@ -713,6 +790,12 @@ class MMDLearner:
                         out[f"acc_escape_p{lo}"] = float(bs[k, 0]) / den
                         out[f"escape_pos_p{lo}"] = float(bs[k, 1]) / den
                 out.update(escape_band_stats(batch))
+            if keep_d is not None:
+                # 重みを掛ける前の値（蒸留の行の平均。全ミニバッチの和の比）。distill_agree = 最善手が教師と一致した割合
+                ds = ss[:, _DIS0:].sum(0)
+                den = max(float(ds[3]), 1.0)
+                out.update(loss_distill_kl=float(ds[0]) / den, loss_distill_v=float(ds[1]) / den,
+                           distill_agree=float(ds[2]) / den, rows_distill=int(keep_d.sum()))
             rd_sum, rd_cnt = (float(x) for x in ratio_dev_first)
             out["ratio_dev_first"] = rd_sum / rd_cnt if rd_cnt else 0.0
         else:
@@ -730,13 +813,16 @@ class MMDLearner:
         out.update(gae_sec=t_gae - t_start, prox_sec=t_prox - t_gae, train_sec=t_train - t_prox)
         return out
 
-    def prepare(self, batch, adv, g_td, v_act, keep_p, wp, keep_v, wv, value_only=False):
-        """更新の頭: 残した行（方策か価値のどちらか = U）を U の並びで持ち直し（合法手の CSR も拾い直す）、
-        勾配なしで近い方策（pipeline の decoupled）と磁石の対数確率を方策の行について求める。
-        (`_Rows`, 外側の重要度が上限に当たった割合) を返す"""
+    def prepare(self, batch, adv, g_td, v_act, keep_p, wp, keep_v, wv, value_only=False, keep_d=None):
+        """更新の頭: 残した行（方策か価値か蒸留のどれか = U）を U の並びで持ち直し（合法手の CSR も拾い直す）、
+        勾配なしで近い方策（pipeline の decoupled）と磁石の対数確率を方策の行について、教師の対数確率と価値を蒸留の行
+        （`keep_d`。None = 蒸留しない）について求める。(`_Rows`, 外側の重要度が上限に当たった割合) を返す"""
         cfg, parsed = self.cfg, self.parsed
         dev = self.device
-        U = (keep_p | keep_v).nonzero().squeeze(1)
+        sel = keep_p | keep_v
+        if keep_d is not None:
+            sel = sel | keep_d
+        U = sel.nonzero().squeeze(1)
         counts_all = batch["legal_counts"].long()
         ptr_all = batch.get("_legal_ptr")
         if ptr_all is None:
@@ -745,7 +831,7 @@ class MMDLearner:
         counts_u = counts_all[U]
         pos_u = csr_positions(ptr_all, counts_all, U, int(counts_u.sum()))
         st = _Rows(self, batch, U, counts_u, batch["legal_cols"][pos_u], batch["mu_logp"][pos_u].float(),
-                   adv[U], g_td[U], wp[U], wv[U], v_act[U])
+                   adv[U], g_td[U], wp[U], wv[U], v_act[U], wd=(keep_d[U].float() if keep_d is not None else None))
         # 更新の頭（勾配なし）: 近い方策（pipeline の decoupled）と磁石の対数確率を、方策の行について求める
         pol_loc = (st.wp_cpu > 0).nonzero().squeeze(1)
         capped = 0.0
@@ -767,6 +853,16 @@ class MMDLearner:
                 lp_m = (legal_log_policy(self._fwd(forward)(mag_net, obs)[0].gather(1, idx), pmask)
                         if mag_net is not None else None)
                 st.lrho[pos] = magnet_log_probs(mag_kind, lp_m, pmask, cnt)[pmask]
+            if keep_d is not None:
+                # 教師: 同じ観測（教師のプレーンが少なければ先頭だけを読む）・同じ合法手の上の対数確率と、価値
+                # （教師の価値は ±1 の勝敗の単位という前提。価値を蒸留するのは reward_scale 1 のときだけ = update が止める）
+                dis_loc = (st.wd_cpu > 0).nonzero().squeeze(1)
+                for i in range(0, len(dis_loc), cfg.chunk):
+                    rows = dis_loc[i:i + cfg.chunk]
+                    obs, pmask, apos, idx, pos = st.view(rows)
+                    lg_t, v_t = forward(self.teacher, obs)
+                    st.lteach[pos] = legal_log_policy(lg_t.gather(1, idx), pmask)[pmask]
+                    st.vteach[rows.to(dev)] = v_t.float() * self._reg_scale
         if need_prox:
             # 外側の重要度 is = min(π_prox(a) / μ(a), 上限)。行ごとの選んだ手の位置で拾う
             ia = st.act_pos[pol_loc.to(dev)]
@@ -776,9 +872,10 @@ class MMDLearner:
             capped = float((is_raw > cfg.prox_cap).float().mean()) if len(pol_loc) else 0.0
         return st, capped
 
-    def _chunk_loss(self, st, rows, m_pol, m_val, temp, value_only, first):
+    def _chunk_loss(self, st, rows, m_pol, m_val, temp, value_only, first, m_dis=1, w_d=0.0):
         """1チャンクの損失（ミニバッチの m で割った和）と、ログ用の和 [pol, kl, mag, lv, vf_change, |r − 1| > clip の行の数,
-        方策の行の数, 最初の歩の |π_θ/μ − 1| の和, その数, 補助ヘッドの損失, 玉の逃げ場の損失, 以降は玉の逃げ場の手数帯別の和（`_NSTATS`）]"""
+        方策の行の数, 最初の歩の |π_θ/μ − 1| の和, その数, 補助ヘッドの損失, 玉の逃げ場の損失, 玉の逃げ場の手数帯別の和,
+        蒸留の和（`_DIS0`）]。蒸留は w_d > 0 かつ st が蒸留の行を持つときだけ（重み w_d、ミニバッチの蒸留の行の数 m_dis）"""
         cfg = self.cfg
         dev = self.device
         obs, pmask, apos, idx, pos = st.view(rows)
@@ -817,6 +914,21 @@ class MMDLearner:
         mag = (w * (p * (lp - lrho)).sum(1)).sum() / m_pol
         lv = (wv * (v - g) ** 2).sum() / m_val
         loss = cfg.pol_scale * pol + temp * mag + cfg.vf * lv + cfg.kl * self._reg_scale * kl
+        if w_d > 0 and st.wd is not None:
+            # オンポリシー蒸留: 逆KL（学習するネットの方策の期待値で教師との対数比を測る）と価値の二乗誤差
+            wd = st.wd[r]
+            lt = zero.clone()
+            lt[pmask] = st.lteach[pos]
+            kl_t = (p * (lp - lt)).sum(1)
+            dv = (v - st.vteach[r]) ** 2
+            ld = (wd * (kl_t + cfg.distill_vf * dv)).sum() / m_dis
+            loss = loss + w_d * ld
+            with torch.no_grad():
+                agree = (lp.masked_fill(~pmask, -math.inf).argmax(1) == lt.masked_fill(~pmask, -math.inf).argmax(1))
+                stats[_DIS0] = (wd * kl_t.detach()).sum()
+                stats[_DIS0 + 1] = (wd * dv.detach()).sum()
+                stats[_DIS0 + 2] = (wd * agree).sum()
+                stats[_DIS0 + 3] = wd.sum()
         if use_aux:
             mc = st.mclass[r]
             ok = mc >= 0  # 区分が付かなかった行（起きない見込み）は数えない
@@ -894,7 +1006,8 @@ class MMDLearner:
                 **({"aux": self.aux.state_dict(), "aux_opt": self.aux_opt.state_dict()} if self.aux is not None else {}),
                 **({"aux_esc": self.aux_esc.state_dict(), "aux_esc_opt": self.aux_esc_opt.state_dict()}
                    if self.aux_esc is not None else {}),
-                **({"init_from": self.init_from} if self.init_from else {})}
+                **({"init_from": self.init_from} if self.init_from else {}),
+                **({"distill_t0": self.distill_t0} if self.distill_t0 is not None else {})}
 
     def load_state_dict(self, d):
         if d.get("algo", "rnad") != "mmd":
@@ -911,6 +1024,7 @@ class MMDLearner:
             self.gen.set_state(d["gen"].cpu())
         self.filt_hist = [x.cpu() for x in d.get("filt_hist", [])]
         self.init_from = d.get("init_from")
+        self.distill_t0 = d.get("distill_t0")
         if "aux" in d:
             self._ensure_aux()
             self.aux.load_state_dict(d["aux"])
@@ -949,6 +1063,9 @@ class MMDLearner:
             raise ValueError("MMD の途中から mix:init の磁石には切り替えられない（始めたときの写しが残っているとは限らない）")
         if cfg.magnet_avg > 0 and not prev["magnet_avg"] > 0:
             self.magnet_net.load_state_dict(self.target.state_dict())
+        if cfg.distill > 0 and not prev.get("distill", 0.0) > 0:
+            # 途中から蒸留を入れたら、減らす予定はこの更新から数える
+            self.distill_t0 = self.step_count
         if parsed["filter"][0] == "quantile" and cfg.filt_window > 1:
             self.filt_hist = self.filt_hist[-(cfg.filt_window - 1):]
         else:
@@ -984,7 +1101,7 @@ def _value_forward(net, x):
 class _Rows:
     """1回の更新で使う行（U）の持ち物。小さい配列はデバイスに置き、観測は device_batch なら U の分だけ1回で送る"""
 
-    def __init__(self, learner, batch, U, counts_u, cols_u, mulp_u, adv, g, wp, wv, v_old):
+    def __init__(self, learner, batch, U, counts_u, cols_u, mulp_u, adv, g, wp, wv, v_old, wd=None):
         dev = learner.device
         self.dev = dev
         self.batch = batch
@@ -1001,6 +1118,11 @@ class _Rows:
         self.adv, self.g, self.v_old = adv.to(dev), g.to(dev), v_old.to(dev)
         self.wp, self.wv = wp.to(dev), wv.to(dev)
         self.wp_cpu, self.wv_cpu = wp, wv
+        # 蒸留の行の重み（None = 蒸留しない）と、教師の合法手の対数確率（U の CSR の位置）・価値
+        self.wd_cpu = wd if wd is not None else torch.zeros(len(U))
+        self.wd = wd.to(dev) if wd is not None else None
+        self.lteach = torch.zeros_like(self.mulp) if wd is not None else None
+        self.vteach = torch.zeros(len(U), device=dev) if wd is not None else None
         self.is_w = torch.ones(len(U), device=dev)
         self.obs = batch["obs"][U].to(dev) if learner.device_batch else None
         self.mclass = batch["move_class"][U].to(dev, torch.long) if "move_class" in batch else None
