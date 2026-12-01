@@ -106,6 +106,9 @@ def load_net(path: str, channels: int, blocks: int, which: str = "target", plane
         if extras:
             planes = planes_for(extras)
         return PolicyValueNet(channels, blocks, planes, extras or ())
+    if str(path).endswith(".bin") and extras is None:
+        # Rust 用に書き出した重み（TSRLPV01。凍結版の models/*.bin・policy_<step>.bin）。錨・教師に使う
+        return read_weights(path)
     ck = torch.load(path, map_location="cpu")
     if extras is not None:
         ck = with_extras(ck, extras, path)
@@ -145,6 +148,31 @@ def parse_lambda_schedule(spec: str, schedule: int):
             step -= n
         return parts[-1][0]
     return at, max(lam for lam, _ in parts)
+
+
+def resolve_teacher(spec: str, frozen_models: str) -> pathlib.Path:
+    """--distill-teacher の指定 → 重みのファイル。凍結版の名前（rl_*）なら --frozen-models/<名前>.bin、
+    それ以外はパス（.bin = 書き出した重み / それ以外 = train_bc.py・train_rnad.py の checkpoint のターゲット）"""
+    if spec.startswith("rl_policy:"):
+        spec = spec[len("rl_policy:"):]
+    path = pathlib.Path(spec)
+    if not path.exists() and spec.startswith("rl_") and "/" not in spec:
+        path = pathlib.Path(frozen_models) / f"{spec}.bin"
+    if not path.exists():
+        raise SystemExit(f"教師 {spec} の重み {path} が無い")
+    return path
+
+
+def parse_distill_decay(spec: str):
+    """--distill-decay '<始め>:<終わり>'（蒸留を始めてからの更新回数）→ (始め, 終わり)。空なら (0, 0) = 下げない。
+    '<終わり>' だけなら (0, 終わり) = 最初から線形に下げる"""
+    if not spec:
+        return (0, 0)
+    a, sep, b = spec.partition(":")
+    try:
+        return (int(a), int(b)) if sep else (0, int(a))
+    except ValueError as e:
+        raise SystemExit(f"--distill-decay {spec} は '<始め>:<終わり>'（更新回数）") from e
 
 
 def save_checkpoint(learner, path: pathlib.Path, collect_cfg=None) -> None:
@@ -187,6 +215,8 @@ def check_algo_args(ap, args):
             raise SystemExit("--aux-class は --algo mmd のときだけ使う（R-NaD の学習器には付けていない）")
         if args.aux_escape > 0:
             raise SystemExit("--aux-escape は --algo mmd のときだけ使う（R-NaD の学習器には付けていない）")
+        if args.distill_teacher:
+            raise SystemExit("--distill-teacher は --algo mmd のときだけ使う（R-NaD の学習器には付けていない）")
         return None
     if not args.compact_legal:
         raise SystemExit("--algo mmd は --compact-legal と一緒に使う（収集方策の対数確率を合法手の添字の並びで持つ）")
@@ -215,9 +245,27 @@ def check_algo_args(ap, args):
             max_grad_norm=args.mmd_max_grad_norm, adam_b1=args.mmd_adam_b1, value_warmup=args.mmd_value_warmup,
             adv_norm=args.mmd_adv_norm, aux_class=(args.aux_class if args.aux_class > 0 else None),
             aux_escape=(args.aux_escape if args.aux_escape > 0 else None),
+            **distill_overrides(args),
             target_avg=args.target_avg)
     except ValueError as e:
         raise SystemExit(f"MMD の設定: {e}") from e
+
+
+def distill_overrides(args) -> dict:
+    """オンポリシー蒸留の MMDConfig の値（--distill-teacher が無ければ何も入れない = 既定の 0 のまま。
+    使わない run の設定は従来と同じ）"""
+    if not args.distill_teacher:
+        given = [f for f, on in (("--distill", args.distill is not None), ("--distill-vf", args.distill_vf is not None),
+                                 ("--distill-rows", args.distill_rows is not None), ("--distill-decay", args.distill_decay))
+                 if on]
+        if given:
+            raise SystemExit(f"{' '.join(given)} は --distill-teacher と一緒に使う")
+        return {}
+    path = resolve_teacher(args.distill_teacher, args.frozen_models)
+    sha = hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+    return {"distill": 1.0 if args.distill is None else args.distill, "distill_vf": args.distill_vf,
+            "distill_rows": args.distill_rows, "distill_decay": parse_distill_decay(args.distill_decay),
+            "distill_teacher": sha}
 
 
 def start_mmd_from_init(learner, args):
@@ -278,6 +326,18 @@ def main() -> None:
                     help="（--algo mmd）自玉の逃げ場（玉の周り8マスのそれぞれへ真実の盤面で動けるか）を当てる補助ヘッドの"
                          f"損失の重み（0 = 使わない。値を省くと {AUX_ESCAPE_DEFAULT}。報酬・方策の目的は変えない。"
                          "ラベルは tsuitate-bot の VecEnv.king_escape）")
+    dg = ap.add_argument_group("オンポリシー蒸留（--algo mmd のときだけ。rnad/README.md）")
+    dg.add_argument("--distill-teacher", default="",
+                    help="教師のネット: 凍結版の名前（rl_*。--frozen-models/<名前>.bin）・書き出した重み（.bin）・checkpoint"
+                         "（ターゲット）。学習するネットが自己対局で集めた局面で、教師の方策へ逆KL・価値へ二乗誤差で寄せる。"
+                         "教師の入力は学習するネット以下のプレーン数（同じ観測の先頭を読む）")
+    dg.add_argument("--distill", type=float, default=None, help="蒸留の損失の重み（既定 1.0。0 = 蒸留しない）")
+    dg.add_argument("--distill-vf", type=float, default=None, help="蒸留の価値の二乗誤差の倍率（方策の KL に対して。既定 1.0）")
+    dg.add_argument("--distill-rows", type=float, default=None,
+                    help="蒸留に使う行の割合（全行から一様に。既定 1.0 = 全行）")
+    dg.add_argument("--distill-decay", default="",
+                    help="蒸留の重みを下げる予定 '<始め>:<終わり>'（蒸留を始めてからの更新回数）。始めまでは --distill、"
+                         "終わりで 0 になるよう線形に下げ、以後は通常の強化学習（教師を通さない）。空 = 下げない")
     ap.add_argument("--override-config", action="store_true",
                     help="再開時に checkpoint と違う設定（学習率・β など）を使うことを許す。"
                          "指定しないと設定の食い違いは停止する")
@@ -689,6 +749,16 @@ def main() -> None:
                              stale_actor=args.pipeline, compile=args.compile)
         if ck is None and args.init != "none":
             start_mmd_from_init(learner, args)
+        if mcfg.distill > 0:
+            t_path = resolve_teacher(args.distill_teacher, args.frozen_models)
+            teacher = load_net(str(t_path), args.channels, args.blocks)
+            try:
+                learner.set_teacher(teacher)
+            except ValueError as e:
+                raise SystemExit(f"教師 {t_path}: {e}") from e
+            print(f"オンポリシー蒸留: 教師 {t_path}（{teacher.config['planes']}枚・{teacher.config['channels']}ch×"
+                  f"{teacher.config['blocks']}、sha256 {mcfg.distill_teacher}）、重み {mcfg.distill}・予定 "
+                  f"{tuple(mcfg.distill_decay)}", flush=True)
     else:
         learner = RNaDLearner(init_net, cfg, device, packed=args.packed, device_batch=args.device_batch,
                               fused=args.fused, compile=args.compile)
