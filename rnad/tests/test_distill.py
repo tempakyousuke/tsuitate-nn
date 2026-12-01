@@ -167,6 +167,21 @@ def check_schedule(bt):
     L.distill_t0 = 120  # 途中から入れたときはそこから数える
     assert L.distill_weight(125) == 2.0 and L.distill_weight(150) == 0.0
     assert learner(make_config("tsuitate", distill=1.5)).distill_weight(10**6) == 1.5
+    # 価値だけを合わせる始めの更新（value_warmup）は蒸留しないので、予定はその後から数える
+    # （数えると warmup 4・予定 (2, 4) で蒸留が一度も動かない）
+    W = learner(make_config("tsuitate", chunk=64, steps=2, distill=2.0, distill_decay=(2, 4), value_warmup=4))
+    assert W.distill_start() == 4
+    assert [W.distill_weight(s) for s in (4, 6, 7, 8)] == [2.0, 2.0, 1.0, 0.0]
+    W.distill_t0 = 2  # 途中から入れた更新が warmup の中なら warmup の後から
+    assert W.distill_start() == 4
+    W.distill_t0 = 9
+    assert W.distill_start() == 9
+    W.distill_t0 = None
+    ws = []
+    for _ in range(6):
+        lg = W.update(dict(bt))
+        ws.append((lg["value_only"], lg["distill_w"], "loss_distill_kl" in lg))
+    assert ws == [(True, 0.0, False)] * 4 + [(False, 2.0, True)] * 2, ws
     for bad in [(5, 5), (10, 0), (-1, 3), (1, 2, 3)]:
         try:
             make_config("tsuitate", distill=1.0, distill_decay=bad)
@@ -201,7 +216,16 @@ def check_reject(bt):
         pass
     else:
         raise AssertionError("生徒より入力の多い教師が通った")
-    print("T5 止まる: 教師なしの distill > 0・生徒より入力の多い教師")
+    # 価値の蒸留は報酬の単位が 1 のときだけ（教師の価値は ±1 の勝敗の単位という前提）。方策だけの蒸留は通る
+    try:
+        learner(cfg).update(dict(bt), reward_scale=2.0)
+    except ValueError as e:
+        assert "distill_vf" in str(e)
+    else:
+        raise AssertionError("reward_scale 2 で価値の蒸留が通った")
+    lg = learner(make_config("tsuitate", chunk=64, steps=2, distill=1.0, distill_vf=0.0)).update(dict(bt), reward_scale=2.0)
+    assert lg["distill_w"] == 1.0 and "loss_distill_kl" in lg
+    print("T5 止まる: 教師なしの distill > 0・生徒より入力の多い教師・reward_scale ≠ 1 での価値の蒸留")
 
 
 def check_resume():
@@ -269,6 +293,14 @@ def check_train(tmp):
     r = run_train(tmp / "ok", "--distill-teacher", str(t2_path), "--distill-decay", "1:3", "--aux-class", "0.5",
                   "--aux-escape", "--steps", "6")
     assert r.returncode != 0 and "distill_teacher" in r.stderr, r.stderr[-500:]
+    # --override-config を付ければ教師の差し替えも通る（ほかの設定と同じ扱い。上書きした項目と今の重みが出る）
+    r = run_train(tmp / "ok", "--distill-teacher", str(t2_path), "--distill-decay", "1:3", "--aux-class", "0.5",
+                  "--aux-escape", "--steps", "6", "--override-config")
+    assert r.returncode == 0, r.stderr[-1500:]
+    assert "distill_teacher" in r.stdout and "以後は蒸留しない" in r.stdout, r.stdout[-800:]
+    # 教師なしの蒸留のフラグは R-NaD でも止まる（黙って蒸留なしで始めない）
+    r = run_train(tmp / "rej3", "--distill", "1", "--distill-decay", "2:4", algo="rnad")
+    assert r.returncode != 0 and "--algo mmd のときだけ" in r.stderr, r.stderr[-500:]
     for i, extra in enumerate([["--fast-collect", "py"], ["--pipeline"]]):
         r = run_train(tmp / f"fast{i}", "--distill-teacher", str(t_path), "--distill-rows", "0.5", *extra)
         assert r.returncode == 0, (extra, r.stderr[-1500:])

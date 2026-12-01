@@ -215,8 +215,9 @@ def check_algo_args(ap, args):
             raise SystemExit("--aux-class は --algo mmd のときだけ使う（R-NaD の学習器には付けていない）")
         if args.aux_escape > 0:
             raise SystemExit("--aux-escape は --algo mmd のときだけ使う（R-NaD の学習器には付けていない）")
-        if args.distill_teacher:
-            raise SystemExit("--distill-teacher は --algo mmd のときだけ使う（R-NaD の学習器には付けていない）")
+        given = distill_flags_given(args)
+        if given:
+            raise SystemExit(f"{' '.join(given)} は --algo mmd のときだけ使う（R-NaD の学習器には付けていない）")
         return None
     if not args.compact_legal:
         raise SystemExit("--algo mmd は --compact-legal と一緒に使う（収集方策の対数確率を合法手の添字の並びで持つ）")
@@ -251,13 +252,19 @@ def check_algo_args(ap, args):
         raise SystemExit(f"MMD の設定: {e}") from e
 
 
+def distill_flags_given(args) -> list:
+    """付いているオンポリシー蒸留のフラグの名前"""
+    return [f for f, on in (("--distill-teacher", args.distill_teacher), ("--distill", args.distill is not None),
+                            ("--distill-vf", args.distill_vf is not None),
+                            ("--distill-rows", args.distill_rows is not None), ("--distill-decay", args.distill_decay))
+            if on]
+
+
 def distill_overrides(args) -> dict:
     """オンポリシー蒸留の MMDConfig の値（--distill-teacher が無ければ何も入れない = 既定の 0 のまま。
     使わない run の設定は従来と同じ）"""
     if not args.distill_teacher:
-        given = [f for f, on in (("--distill", args.distill is not None), ("--distill-vf", args.distill_vf is not None),
-                                 ("--distill-rows", args.distill_rows is not None), ("--distill-decay", args.distill_decay))
-                 if on]
+        given = distill_flags_given(args)
         if given:
             raise SystemExit(f"{' '.join(given)} は --distill-teacher と一緒に使う")
         return {}
@@ -828,6 +835,17 @@ def main() -> None:
         (out / f"config_resume_{learner.step_count}.json").write_text(json.dumps(record, indent=2))
     else:
         (out / "config.json").write_text(json.dumps(record, indent=2))
+    if args.algo == "mmd" and mcfg.distill > 0:
+        # 予定は蒸留を始めた更新から数える（途中から --distill-decay を付けた再開でも、付けた更新からではない）ので、
+        # 今どこにいるかを出す。重みは下がる一方なので、ここで 0 なら以後は教師を通さない
+        d_at = learner.step_count - learner.distill_start()
+        d_w = learner.distill_weight()
+        print(f"  蒸留を始めてから {max(d_at, 0)} 更新（始まるのは step {learner.distill_start()}）、今の重み {d_w:g}"
+              + ("（予定の終わりを過ぎている = 以後は蒸留しない）" if d_w <= 0 else ""), flush=True)
+        if d_w > 0 and mcfg.distill_vf > 0 and reward_scale != 1.0:
+            raise SystemExit(f"価値の蒸留（--distill-vf > 0）は報酬の単位が 1 のときだけ（今の reward_scale は {reward_scale:g}）。"
+                             "教師の価値は ±1 の勝敗の単位という前提で、整形・ボーナス込みの価値の目標と食い違う。"
+                             "--shape / --nyugyoku / --guard / --speed と一緒に使うなら --distill-vf 0 にする")
 
     if not 0.0 <= args.league_frac <= 1.0:
         raise SystemExit(f"--league-frac {args.league_frac} は 0〜1 にする")

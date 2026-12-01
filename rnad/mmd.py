@@ -140,7 +140,8 @@ class MMDConfig:
     # （pps の行は |A| に偏るので、学習側が訪れた局面の分布を保つため）
     distill_rows: float = 1.0
     # 蒸留の重みの減らし方 (始め, 終わり): 蒸留を始めてからの更新回数が「始め」までは distill、「終わり」で 0 になるよう
-    # 線形に下げる（以後 0 = 通常の強化学習。重みが 0 の更新は教師を通さない）。(0, 0) = 下げない
+    # 線形に下げる（以後 0 = 通常の強化学習。重みが 0 の更新は教師を通さない）。(0, 0) = 下げない。
+    # 価値だけを合わせる始めの更新（value_warmup）は蒸留しないので数えない（`MMDLearner.distill_start`）
     distill_decay: tuple = (0, 0)
     # 教師の重みの sha256（先頭16桁）。再開で別の教師を黙って使わないための印（train_rnad.py が入れる）
     distill_teacher: str = ""
@@ -550,12 +551,18 @@ class MMDLearner:
         self.teacher = net.to(self.device).eval()
         self.teacher.requires_grad_(False)
 
+    def distill_start(self):
+        """蒸留が実際に始まる更新回数（予定の起点）。価値だけを合わせる始めの更新（`value_warmup`）は蒸留しないので、
+        その後から数える（数えないと、warmup が予定の終わりより長い run で蒸留が一度も動かない）"""
+        warm_end = self.mmd_t0 + self.cfg.value_warmup
+        return warm_end if self.distill_t0 is None else max(self.distill_t0, warm_end)
+
     def distill_weight(self, step=None):
         """その更新の蒸留の重み（`distill_decay` の予定）"""
         cfg = self.cfg
         if cfg.distill <= 0:
             return 0.0
-        s = (self.step_count if step is None else step) - (self.mmd_t0 if self.distill_t0 is None else self.distill_t0)
+        s = (self.step_count if step is None else step) - self.distill_start()
         a, b = cfg.distill_decay
         if b <= 0 or s <= a:
             return cfg.distill
@@ -646,6 +653,11 @@ class MMDLearner:
         w_d = 0.0 if value_only else self.distill_weight()
         if w_d > 0 and self.teacher is None:
             raise ValueError("distill > 0 には教師が要る（MMDLearner.set_teacher）")
+        if w_d > 0 and cfg.distill_vf > 0 and reward_scale != 1.0:
+            # 教師の価値がどの報酬の単位か（整形・ボーナスつきで学習したか）は重みからは分からず、学習するネットの価値の
+            # 目標も整形込みになるので、教師の価値へ寄せると目標が食い違う。方策だけの蒸留（distill_vf 0）は使える
+            raise ValueError(f"価値の蒸留（distill_vf > 0）は reward_scale 1 のときだけ（今は {reward_scale}。"
+                             "報酬の整形・ボーナスと一緒に使うなら distill_vf を 0 にする）")
         use_esc = cfg.aux_escape > 0 and not value_only
         if cfg.aux_escape > 0:
             if "king_escape" not in batch or "escape_ply" not in batch:  # 更新を始める前に止める
@@ -843,7 +855,7 @@ class MMDLearner:
                 st.lrho[pos] = magnet_log_probs(mag_kind, lp_m, pmask, cnt)[pmask]
             if keep_d is not None:
                 # 教師: 同じ観測（教師のプレーンが少なければ先頭だけを読む）・同じ合法手の上の対数確率と、価値
-                # （報酬の単位 reward_scale に合わせて縮める。教師の価値は ±1 の単位）
+                # （教師の価値は ±1 の勝敗の単位という前提。価値を蒸留するのは reward_scale 1 のときだけ = update が止める）
                 dis_loc = (st.wd_cpu > 0).nonzero().squeeze(1)
                 for i in range(0, len(dis_loc), cfg.chunk):
                     rows = dis_loc[i:i + cfg.chunk]
