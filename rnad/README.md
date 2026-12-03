@@ -43,6 +43,7 @@ ARENA_MATCH_SEED=20260927 cargo run --release --bin arena -- 100 "rl_policy:<pol
 | `train_bc.py` | 記録を真似る教師あり学習。局単位で学習/検証を分ける |
 | `export_weights.py` | Rust 推論用の重み（`TSRLPV01` 形式、BatchNorm は畳み込みへ畳み込む）。`--tiny --test-vector` で tsuitate-bot のテスト用フィクスチャを作る |
 | `widen_planes.py` | checkpoint の入力プレーンを広げる（v1 → v2）・v3 以降の組を足す（`--opp-hand-planes` / `--opp-foul-planes` / `--king-foul-planes` / v5 の `--lost-fresh-planes` / `--lost-role-planes` / `--cap-role-planes` / `--pawn-file-planes` / v6 の `--king-tight-planes` / `--check-clock-planes` / `--checker-memo-planes` / `--own-attack-planes` / `--king-line-planes` / `--opp-count-planes` / `--exposed-planes` / v7 の `--ray-hit-planes`）。足した列は 0 で、元と同じ関数のまま。R-NaD・MMD の checkpoint を読める（下の「入力プレーン」） |
+| `deepen_blocks.py` | checkpoint の幹に残差ブロックを足して深くする（`--blocks 10 [--at end\|spread]`）。足したブロックは2つ目の BatchNorm の γ・β が 0 で恒等写像から始まるので、元と同じ関数のまま続けられる。Adam の状態は番号を付け替え、足した param は exp_avg 0・exp_avg_sq は隣の既存ブロックの写し。出力は新しい `--out` に `checkpoint.pt` として置いて同じ引数で再開する（元の `--out` の `extra_ema.pt` などは元の形のまま） |
 | `fetch_records.py` | GitHub Actions の対局記録を取る |
 | `league.py` | リーグ学習の相手の選び方（負けやすい相手ほど多く当てる） |
 | `guard.py` | 防御特化（玉の周りの固め）の監視値の集計 |
