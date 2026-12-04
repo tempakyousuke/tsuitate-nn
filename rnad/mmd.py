@@ -907,7 +907,10 @@ class MMDLearner:
         w, a, isw = st.wp[r], st.adv[r], st.is_w[r]
         lp_a = lp.gather(1, apos[:, None]).squeeze(1)
         prox_a = prox.gather(1, apos[:, None]).squeeze(1)
-        ratio = (lp_a - prox_a).exp()
+        # 対数比に上限を付ける: 方策が1更新で大きく動くと（--distill-teacher の重みが大きいとき。乱数初期化から重み 1.0 で
+        # 中心との KL が 1更新 3〜4 nat）exp が float32 で inf になり、a = 0 の行で 0 × inf = NaN、a < 0 の行で損失が −inf になる。
+        # e^20 はクリップの上限 1 + clip よりはるかに大きいので、あふれない範囲では値は変わらない
+        ratio = (lp_a - prox_a).clamp(max=20.0).exp()
         surr = torch.minimum(a * ratio, a * ratio.clamp(1 - cfg.clip, 1 + cfg.clip))
         pol = -(w * isw * surr).sum() / m_pol
         kl = (w * (p * (lp - prox)).sum(1)).sum() / m_pol
