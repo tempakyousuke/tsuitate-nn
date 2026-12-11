@@ -47,7 +47,9 @@ EXTRA_FLAGS = {"opp_hand_planes": "opp_hand", "opp_foul_planes": "opp_fouls", "k
                "king_line_planes": "king_lines", "opp_count_planes": "opp_counts",
                "exposed_planes": "exposed", "ray_hit_planes": "ray_hits", "drop_foul_planes": "drop_fouls",
                "king_tight4_planes": "king_tight4", "home_knight_planes": "home_knights",
-               "opp_board_planes": "opp_board"}
+               "opp_board_planes": "opp_board", "checkers8_planes": "checkers8",
+               "checker_memo8_planes": "checker_memo8", "king_tight6_planes": "king_tight6",
+               "hand_total_planes": "hand_total"}
 # エラーメッセージに出すフラグの一覧
 EXTRA_FLAG_NAMES = " / ".join("--" + f.replace("_", "-") for f in EXTRA_FLAGS)
 
@@ -107,6 +109,20 @@ def add_extra_flags(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--opp-board-planes", action="store_true",
                     help="v8: 相手の盤上の駒数の下界・上界（14枚。駒種別・全面。下界 = 保有数 − 持ち駒の上界、上界 = 保有数 − "
                          "持ち駒の下界〔取られたら +1、相手が駒を取らない手を指したら −1〕）を入力に使う")
+    ap.add_argument("--checkers8-planes", action="store_true",
+                    help="v9: 王手駒がいうるマス（1枚。行動マスクの版 8 の推論 = 自駒の遮り・相手が持ちうる駒種・開き王手の元の"
+                         "マスの否定で作る。値は 1/候補数）を入力に使う。版 2 の推論の 88番は読まなくなる"
+                         "（既存の checkpoint に足すと、88番の列の重みを移す）")
+    ap.add_argument("--checker-memo8-planes", action="store_true",
+                    help="v9: 取らずに逃げた王手駒がいたかもしれないマス（1枚）を版 8 の推論の候補で作ったものを入力に使う。"
+                         "v6 の 131番は読まなくなる（既存の checkpoint に足すと、131番を読んでいれば列の重みを移す）")
+    ap.add_argument("--king-tight6-planes", action="store_true",
+                    help="v9: 相手玉がいうるマスの締めた版の規則 1〜6（1枚。規則 5 = 居ると分かっている駒を王手の読みに使う、"
+                         "規則 6 = 自分の飛び駒が通り抜けたマスに玉はいない）を入力に使う。152番・124番・89番は読まなくなる"
+                         "（既存の checkpoint に足すと、元のネットが読んでいた方の列の重みを移す）")
+    ap.add_argument("--hand-total-planes", action="store_true",
+                    help="v9: 相手の持ち駒の合計の下界・上界（2枚、全面、÷20。下界は取られたら +1・相手が駒を取らない手で −1 を"
+                         "合計で数える = 1手で打てるのは1枚。上界は駒種ごとの上界の和）を入力に使う")
     ap.add_argument("--king-line-planes", action="store_true",
                     help="v6: 自玉の筋（2枚。8方向に最初の自駒の手前までのマス / その最初の自駒で、先に自駒でないマスが"
                          "続くもの = ピンされうる駒）を入力に使う")
