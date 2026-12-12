@@ -26,7 +26,8 @@ from export_weights import read as read_weights  # noqa: E402
 from export_weights import write as write_weights  # noqa: E402
 from mmd import MMDLearner, make_config  # noqa: E402
 from model import (DROPPABLE_PLANES, EXTRA_PLANES, REPLACES, NUM_PLANES, NUM_PLANES_DEDUCED, NUM_PLANES_V3,  # noqa: E402
-                   NUM_PLANES_V4, NUM_PLANES_V5, NUM_PLANES_V6, NUM_PLANES_V7, NUM_PLANES_V8, NUM_PLANES_V9, PolicyValueNet,
+                   NUM_PLANES_V4, NUM_PLANES_V5, NUM_PLANES_V6, NUM_PLANES_V7, NUM_PLANES_V8, NUM_PLANES_V9, NUM_PLANES_V10,
+                   PolicyValueNet,
                    planes_for,
                    unused_planes)
 from rnad import RNaDConfig, RNaDLearner  # noqa: E402
@@ -34,6 +35,7 @@ from widen_planes import EXTRA_FLAGS, add_extra_flags, extras_from_args, widen_c
 
 DEV = torch.device("cpu")
 CFG = RNaDConfig(eta=0.2, beta=16.0, lr=2e-4, schedule_sizes=(200,), schedule_repeats=(1,))
+V10_GROUPS = ["king_free", "opp_seq"]
 V9_GROUPS = ["checkers8", "checker_memo8", "king_tight6", "hand_total"]
 V8_GROUPS = ["drop_fouls", "king_tight4", "home_knights", "opp_board"]
 V7_GROUPS = ["ray_hits"]
@@ -46,20 +48,24 @@ CHOICES = [
     (NUM_PLANES_V4, ["king_fouls", "opp_fouls", "opp_hand"]),
     (NUM_PLANES_V5, []), (NUM_PLANES_V5, ["lost_fresh"]), (NUM_PLANES_V5, ["lost_roles"]), (NUM_PLANES_V5, ["cap_roles"]),
     (NUM_PLANES_V5, ["pawn_files"]), (NUM_PLANES_V5, ["cap_roles", "king_fouls", "lost_roles", "opp_hand"]),
-    (NUM_PLANES_V5, sorted(set(EXTRA_PLANES) - set(V6_GROUPS) - set(V7_GROUPS) - set(V8_GROUPS) - set(V9_GROUPS))),
+    (NUM_PLANES_V5, sorted(set(EXTRA_PLANES) - set(V6_GROUPS) - set(V7_GROUPS) - set(V8_GROUPS) - set(V9_GROUPS)
+                           - set(V10_GROUPS))),
     (NUM_PLANES_V6, []), (NUM_PLANES_V6, ["king_tight"]), (NUM_PLANES_V6, ["check_clock", "own_attacks"]),
     (NUM_PLANES_V6, ["checker_memo", "king_lines", "opp_hand", "pawn_files"]), (NUM_PLANES_V6, ["opp_counts"]), (NUM_PLANES_V6, ["exposed"]),
-    (NUM_PLANES_V6, sorted(set(EXTRA_PLANES) - set(V7_GROUPS) - set(V8_GROUPS) - set(V9_GROUPS))),
+    (NUM_PLANES_V6, sorted(set(EXTRA_PLANES) - set(V7_GROUPS) - set(V8_GROUPS) - set(V9_GROUPS) - set(V10_GROUPS))),
     (NUM_PLANES_V7, []), (NUM_PLANES_V7, ["ray_hits"]), (NUM_PLANES_V7, ["king_tight", "ray_hits"]),
-    (NUM_PLANES_V7, sorted(set(EXTRA_PLANES) - set(V8_GROUPS) - set(V9_GROUPS))),
+    (NUM_PLANES_V7, sorted(set(EXTRA_PLANES) - set(V8_GROUPS) - set(V9_GROUPS) - set(V10_GROUPS))),
     (NUM_PLANES_V8, []), (NUM_PLANES_V8, ["drop_fouls"]), (NUM_PLANES_V8, ["drop_fouls", "king_tight", "ray_hits"]),
     (NUM_PLANES_V8, ["king_tight4"]), (NUM_PLANES_V8, ["drop_fouls", "king_tight4", "ray_hits"]),
     (NUM_PLANES_V8, ["home_knights"]), (NUM_PLANES_V8, ["opp_board"]),
-    (NUM_PLANES_V8, sorted(set(EXTRA_PLANES) - set(V9_GROUPS))),
+    (NUM_PLANES_V8, sorted(set(EXTRA_PLANES) - set(V9_GROUPS) - set(V10_GROUPS))),
     (NUM_PLANES_V9, []), (NUM_PLANES_V9, ["checkers8"]), (NUM_PLANES_V9, ["checker_memo8"]),
     (NUM_PLANES_V9, ["checker_memo", "checker_memo8"]), (NUM_PLANES_V9, ["king_tight6"]),
     (NUM_PLANES_V9, ["king_tight", "king_tight4", "king_tight6"]), (NUM_PLANES_V9, ["hand_total", "opp_board"]),
-    (NUM_PLANES_V9, sorted(EXTRA_PLANES)),
+    (NUM_PLANES_V9, sorted(set(EXTRA_PLANES) - set(V10_GROUPS))),
+    (NUM_PLANES_V10, []), (NUM_PLANES_V10, ["king_free"]), (NUM_PLANES_V10, ["opp_seq"]),
+    (NUM_PLANES_V10, ["king_free", "king_tight6", "opp_counts"]),
+    (NUM_PLANES_V10, sorted(EXTRA_PLANES)),
 ]
 V5_GROUPS = ["lost_fresh", "lost_roles", "cap_roles", "pawn_files"]
 
@@ -128,7 +134,7 @@ def same(a, b, x_a, x_b, what):
 
 def check_layout():
     spans = sorted(EXTRA_PLANES.values())
-    assert spans[0][0] == NUM_PLANES_DEDUCED and sum(n for _, n in spans) == NUM_PLANES_V9 - NUM_PLANES_DEDUCED
+    assert spans[0][0] == NUM_PLANES_DEDUCED and sum(n for _, n in spans) == NUM_PLANES_V10 - NUM_PLANES_DEDUCED
     for (s, n), (t, _) in zip(spans, spans[1:]):
         assert s + n == t, "組は隙間なく並ぶ"
     assert planes_for([]) == NUM_PLANES_DEDUCED
@@ -144,7 +150,10 @@ def check_layout():
         assert planes_for([name]) == planes_for([name, "ray_hits"]) == NUM_PLANES_V8, name
     for name in V9_GROUPS:
         assert planes_for([name]) == planes_for([name, "opp_board"]) == NUM_PLANES_V9, name
-    assert sorted(V5_GROUPS + V6_GROUPS + V7_GROUPS + V8_GROUPS + V9_GROUPS + ["opp_hand", "opp_fouls", "king_fouls"]) \
+    for name in V10_GROUPS:
+        assert planes_for([name]) == planes_for([name, "hand_total"]) == NUM_PLANES_V10, name
+    assert sorted(V5_GROUPS + V6_GROUPS + V7_GROUPS + V8_GROUPS + V9_GROUPS + V10_GROUPS
+                  + ["opp_hand", "opp_fouls", "king_fouls"]) \
         == sorted(EXTRA_PLANES)
     # 置き換える組の名前とプレーンの対応: i 番目の名前は組の i 番目のプレーンが代わりに読む
     for name, drops in REPLACES.items():
@@ -164,7 +173,7 @@ def check_layout():
     assert tsuitate_rl.NUM_PLANES_V3 == NUM_PLANES_V3 and tsuitate_rl.NUM_PLANES_V4 == NUM_PLANES_V4
     assert tsuitate_rl.NUM_PLANES_V5 == NUM_PLANES_V5 and tsuitate_rl.NUM_PLANES_V6 == NUM_PLANES_V6
     assert tsuitate_rl.NUM_PLANES_V7 == NUM_PLANES_V7 and tsuitate_rl.NUM_PLANES_V8 == NUM_PLANES_V8
-    assert tsuitate_rl.NUM_PLANES_V9 == NUM_PLANES_V9
+    assert tsuitate_rl.NUM_PLANES_V9 == NUM_PLANES_V9 and tsuitate_rl.NUM_PLANES_V10 == NUM_PLANES_V10
     assert [list(g) for g in tsuitate_rl.DROP_ROLE_PLANES] == [DROP_ROLES, PAST_DROP_ROLES], tsuitate_rl.DROP_ROLE_PLANES
     assert dict(tsuitate_rl.EXTRA_PLANE_GROUPS) == {k: tuple(v) for k, v in EXTRA_PLANES.items()}, \
         (tsuitate_rl.EXTRA_PLANE_GROUPS, EXTRA_PLANES)
@@ -335,7 +344,7 @@ def check_replace():
     plain = rnad_learner(NUM_PLANES_V6, ["check_clock"]).net
     assert "drop" not in plain.config and KING_WIDE not in unused_planes(NUM_PLANES_V6, ["check_clock"])
     assert (plain.stem.weight[:, KING_WIDE] != 0).any()
-    every = PolicyValueNet(8, 1, NUM_PLANES_V9, sorted(EXTRA_PLANES), drop=())
+    every = PolicyValueNet(8, 1, NUM_PLANES_V10, sorted(EXTRA_PLANES), drop=())
     assert "drop" not in every.config and every.in_off is None
     # 89番を読む v5 のネットを 136枚へ積み直しても（相手のネットをまとめて推論するとき）、89番を読んだまま
     old = rnad_learner(NUM_PLANES_V5, ["opp_hand", "pawn_files"])
@@ -563,7 +572,8 @@ def check_with_extras():
                            (["ray_hits"], NUM_PLANES_V7), (["drop_fouls"], NUM_PLANES_V8), (["king_tight4"], NUM_PLANES_V8),
                            (["home_knights"], NUM_PLANES_V8), (["opp_board"], NUM_PLANES_V8),
                            (["checkers8"], NUM_PLANES_V9), (["hand_total"], NUM_PLANES_V9),
-                           (sorted(EXTRA_PLANES), NUM_PLANES_V9)):
+                           (["king_free"], NUM_PLANES_V10), (["opp_seq"], NUM_PLANES_V10),
+                           (sorted(EXTRA_PLANES), NUM_PLANES_V10)):
         net = train_rnad.load_net("none", 8, 1, extras=extras)
         assert net.config["planes"] == planes and net.config["extras"] == extras
 
