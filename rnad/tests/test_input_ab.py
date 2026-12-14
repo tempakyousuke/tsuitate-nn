@@ -50,15 +50,16 @@ def check_arms():
     assert flags["v7"] - flags["v6"] == {"--ray-hit-planes"} and flags["v6"] < flags["v7"]
     assert flags["v8"] - flags["v7"] == {"--drop-foul-planes", "--king-tight4-planes", "--home-knight-planes", "--opp-board-planes"} and flags["v7"] < flags["v8"]
     assert flags["v9"] - flags["v8"] == {"--checkers8-planes", "--checker-memo8-planes", "--king-tight6-planes", "--hand-total-planes"} and flags["v8"] < flags["v9"]
-    # v9 は今ある組の全部（組を足したら次の版の行を足すか、このテストを直す）
-    assert flags["v9"] == known, known - flags["v9"]
+    assert flags["v10"] - flags["v9"] == {"--king-free-planes", "--opp-seq-planes"} and flags["v9"] < flags["v10"]
+    # v10 は今ある組の全部（組を足したら次の版の行を足すか、このテストを直す）
+    assert flags["v10"] == known, known - flags["v10"]
 
 
 def check_parse():
     arms = input_ab.parse_arms(ns(arms="v4,v5", arm=["v6k=--planes 91 --x=1"]))
     assert [n for n, _ in arms] == ["v4", "v5", "v6k"]
     assert arms[2][1] == "--planes 91 --x=1"  # 最初の = で分ける
-    assert "v10" in must_fail(input_ab.parse_arms, ns(arms="v10"))
+    assert "v11" in must_fail(input_ab.parse_arms, ns(arms="v11"))
     assert "重複" in must_fail(input_ab.parse_arms, ns(arms="v4", arm=["v4=--planes 86"]))
     assert "腕が無い" in must_fail(input_ab.parse_arms, ns(arms=""))
     for bad in ("a_s1=--planes 86", "a:b=--planes 86", "a,b=--planes 86", "=--planes 86", "noequals"):
