@@ -50,7 +50,7 @@ EXTRA_FLAGS = {"opp_hand_planes": "opp_hand", "opp_foul_planes": "opp_fouls", "k
                "opp_board_planes": "opp_board", "checkers8_planes": "checkers8",
                "checker_memo8_planes": "checker_memo8", "king_tight6_planes": "king_tight6",
                "hand_total_planes": "hand_total", "king_free_planes": "king_free",
-               "opp_seq_planes": "opp_seq"}
+               "opp_seq_planes": "opp_seq", "king_tight9_planes": "king_tight9"}
 # エラーメッセージに出すフラグの一覧
 EXTRA_FLAG_NAMES = " / ".join("--" + f.replace("_", "-") for f in EXTRA_FLAGS)
 
@@ -129,6 +129,9 @@ def add_extra_flags(ap: argparse.ArgumentParser) -> None:
                          "外だったマスを記録し、0.95^相手の手数。今の候補の外は 1、一度も外になっていないマスは 0）を入力に使う")
     ap.add_argument("--opp-seq-planes", action="store_true",
                     help="v10: 相手の直近 8手の種類（24枚、全面。手ごとに駒を取った・王手をかけた・その手番の反則数 ÷ 3）を入力に使う")
+    ap.add_argument("--king-tight9-planes", action="store_true",
+                    help="v10: 相手玉がいうるマスの締めた版の規則 1〜9（1枚。173番の部分集合）を入力に使う。"
+                         "173番・152番・124番・89番は読まなくなる")
     ap.add_argument("--king-line-planes", action="store_true",
                     help="v6: 自玉の筋（2枚。8方向に最初の自駒の手前までのマス / その最初の自駒で、先に自駒でないマスが"
                          "続くもの = ピンされうる駒）を入力に使う")
