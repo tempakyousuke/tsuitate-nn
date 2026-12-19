@@ -61,12 +61,15 @@ NUM_PLANES_V8 = 171
 # - `hand_total`: 相手の持ち駒の合計の [下界, 上界]（全面、÷20 で 1 に張り付く）。下界は「取られたら +1、相手が駒を
 #   取らない手を指したら −1」を合計で数える（1手で打てるのは1枚なので、駒種ごとの下界の和以上）
 NUM_PLANES_V9 = 176
-# エンコーダ v10（tsuitate-bot の `rl::encode::NUM_PLANES_V10`、2026-12-13）: v9 の後ろに、過去の情報を2組。
+# エンコーダ v10（tsuitate-bot の `rl::encode::NUM_PLANES_V10`、2026-12-13）: v9 の後ろに、過去の情報を2組と、玉の候補を1組。
 # - `king_free`: 相手玉がいないと最後に確かめてからの鮮度（1枚）。自分の手番の頭ごとに締めた相手玉の候補（規則 1〜9）の外だった
 #   マスを記録し、0.95^(その時点からの相手の手数)。今の候補の外は 1、一度も外になっていないマスは 0。玉の候補は相手が指すたびに
 #   1マス広がるので、一度外になったマスの情報が消える。それを残す
 # - `opp_seq`: 相手の直近 8手の種類（24枚、全面）。k 手前ごとに [駒を取った, 王手をかけた, その手番の反則数 ÷ 3]
-NUM_PLANES_V10 = 201
+# - `king_tight9`（2026-12-14 追加）: 締めた相手玉の候補の規則 1〜9（規則 7 = 玉が動いたなら玉のほかは動いていないので空と
+#   分かったマスは空のまま、規則 8 = 打ち歩詰めのありえない歩打ちの反則も占有の証拠、規則 9 = 通り抜けたマスに合駒は入って
+#   いない）。使うネットは 173番・152番・124番・89番を読まない
+NUM_PLANES_V10 = 202
 # 組を持てるネットのプレーン数
 EXTENDED_PLANES = (NUM_PLANES_V3, NUM_PLANES_V4, NUM_PLANES_V5, NUM_PLANES_V6, NUM_PLANES_V7, NUM_PLANES_V8,
                    NUM_PLANES_V9, NUM_PLANES_V10)
@@ -111,6 +114,8 @@ EXTRA_PLANES = {
     "king_free": (176, 1),
     # v10: 相手の直近 8手の種類（[駒を取った, 王手をかけた, 反則数 ÷ 3] × 8、全面）
     "opp_seq": (177, 24),
+    # v10: 相手玉がいうるマス（締めた版の規則 1〜9。173番の部分集合）
+    "king_tight9": (201, 1),
 }
 # **組を使うと読まなくなるプレーン**（2026-11-23）。`king_tight`（締めた相手玉の候補）は確定事実の 89番（相手玉が
 # いうるマス）の部分集合で、締めた版がある限り 89番は相手玉の位置について新しい情報を持たない。残すと、同じ値の
@@ -124,7 +129,8 @@ EXTRA_PLANES = {
 # `king_tight4`（v8）は 124番（`king_tight_v6`。v6 の組 `king_tight` と同じプレーン）と 89番を読まない。
 # 読まないプレーンの名前 → プレーンの番号（複数のこともある）
 DROPPABLE_PLANES = {"king_wide": (89,), "drop_roles": tuple(range(44, 50)), "past_drop_roles": tuple(range(54, 60)),
-                    "king_tight_v6": (124,), "checkers_v2": (88,), "checker_memo_v6": (131,), "king_tight4_v8": (152,)}
+                    "king_tight_v6": (124,), "checkers_v2": (88,), "checker_memo_v6": (131,), "king_tight4_v8": (152,),
+                    "king_tight6_v9": (173,)}
 # 組の名前 → その組を使うと読まなくなるプレーン: (名前, 代わりに読む組の中のプレーンの番号) の列
 # （`widen_planes` が重みを移すときの対応。同じプレーンへ移す列が複数あれば、元のネットが読んでいた列の平均を移す）
 REPLACES = {"king_tight": (("king_wide", 0),), "drop_fouls": (("drop_roles", 0), ("past_drop_roles", 1)),
@@ -132,7 +138,9 @@ REPLACES = {"king_tight": (("king_wide", 0),), "drop_fouls": (("drop_roles", 0),
             # v9: 新しい推論の版は元のプレーンの代わりに読む（`checker_memo_v6` / `king_tight4_v8` は v6 / v8 の組の中の
             # プレーンで、`king_tight_v6` と同じ扱い）
             "checkers8": (("checkers_v2", 0),), "checker_memo8": (("checker_memo_v6", 0),),
-            "king_tight6": (("king_wide", 0), ("king_tight_v6", 0), ("king_tight4_v8", 0))}
+            "king_tight6": (("king_wide", 0), ("king_tight_v6", 0), ("king_tight4_v8", 0)),
+            # v10: 規則 1〜9 の玉の候補は規則 1〜6 の版（v9 の組の中のプレーン）の代わりにも読む
+            "king_tight9": (("king_wide", 0), ("king_tight_v6", 0), ("king_tight4_v8", 0), ("king_tight6_v9", 0))}
 NUM_ACTION_KINDS = 139
 
 
