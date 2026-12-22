@@ -103,7 +103,8 @@ def check_grad_stats():
     assert abs(rep["x"]["trSigma"] - float(tr[2])) < 1e-4 and abs(rep["x"]["G2"] - float(U[2, 2])) < 1e-4
     assert abs(rep["x"]["snr_ratio"] - float(ratio)) < 1e-4
     assert rep["x"]["snr_ratio_lo"] < rep["x"]["snr_ratio"] < rep["x"]["snr_ratio_hi"]
-    assert abs(rep["base"]["snr_ratio"] - 1) < 1e-9
+    assert abs(rep["x"]["tr_ratio"] - float(tr[2] / tr[0])) < 1e-4
+    assert abs(rep["base"]["snr_ratio"] - 1) < 1e-9 and abs(rep["base"]["tr_ratio"] - 1) < 1e-9
 
 
 def check_game_gradients():
@@ -124,15 +125,21 @@ def check_game_gradients():
 
 
 def check_judge():
-    def res(gain, vs, ratio, lo):
-        return {"mse": {tc.PRIMARY: {"gain": (gain, gain - .01, 1), "gain_vs_obs": (vs, vs - .01, 1)}},
-                "grad": {tc.PRIMARY: {"snr_ratio": ratio, "snr_ratio_lo": lo}}}
-    assert tc.judge(res(.05, .05, 1.3, 1.1))[1]
-    for bad in ((.03, .05, 1.3, 1.1), (.05, .03, 1.3, 1.1), (.05, .05, 1.1, 1.05), (.05, .05, 1.3, .9)):
-        assert not tc.judge(res(*bad))[1], bad
-    r = res(.05, .05, 1.3, 1.1)
-    r["grad"] = {}  # 向きが測れなかった・勾配を測っていない → 合格にしない
-    assert not tc.judge(r)[1]
+    def res(*arms):
+        r = {"mse": {}, "grad": {}}
+        for name, (gain, vs, noise, lo) in zip(tc.JUDGED, arms):
+            r["mse"][name] = {"gain": (gain, lo, 1), "gain_vs_obs": (vs, lo, 1)}
+            if noise:
+                r["grad"][name] = {"tr_ratio": noise}
+        return r
+    good = (.05, .05, .9, .01)
+    bads = ((.03, .05, .9, .01), (.05, .03, .9, .01), (.05, .05, 1.1, .01), (.05, .05, .9, -.01))
+    for bad in bads:
+        assert tc.judge(res(bad, bad))[1] == "stop", bad
+        assert tc.judge(res(good, bad))[1] == tc.judge(res(bad, good))[1] == "go", bad
+    unmeasured = (.05, .05, None, .01)
+    assert tc.judge(res(bads[0], unmeasured))[1] == "undecided"  # 雑音を測っていない
+    assert tc.judge(res(bads[0], (.01, .05, None, .01)))[1] == "stop"  # 二乗誤差だけで落ちる
 
 
 def check_resume():

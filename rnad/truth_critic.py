@@ -5,24 +5,29 @@
 
 背景: 学習の A（GAE、λ 0.5）の分散のおよそ35%は「その局面の V のずれ」で、相手の駒が見えない分は V をいくら学習しても
 消えない（分岐の指し継ぎの計測、2026-12-09。`--mmd-vf 2.0` でも loss_v は下がらなかった）。手は観測だけから選ぶので、
-真実を見る価値を基準に使っても方策の勾配の期待値は（価値が正しければ）変わらず、雑音だけが減る。
+真実を見る価値を基準に使っても方策の勾配の期待値は（価値が正しければ）変わらない。
+**雑音が必ず減るわけではない**: λ 1 なら予測が良くなった分だけ A の分散が減るが、λ 0.5 の A は隣り合う局面の価値の差が主で、
+正しい価値どうしなら差の2乗の1局の合計は観測だけでも真実つきでも同じ（どちらも結果の分散になる）。残る利点は、手の結果が
+その手の A に早く表れることなので、雑音の大きさも必ず測る。
 
 本線の学習には触らない。固定したネットの自己対局を毎回新しく集め、critic だけを学習する。腕（どれも固定したネットの幹と
 価値の頭の写しから始める。足す入力の畳み込みは 0 で始めるので、最初の出力は元の V と同じ）:
 
     obs    観測だけ（対照。続けて学習しただけで良くなる分）
     truth  観測 ＋ 真実の相手駒（駒種ごとの 14枚、`VecEnv.truth()`）
-    full   truth ＋ 相手の直近の手番の観測（180度回して向きを合わせる。相手が何を知っているか）。**判定に使う主の腕**
+    full   truth ＋ 相手の直近の手番の観測（180度回して向きを合わせる。相手が何を知っているか）
 
 真実の駒と相手の観測は critic の入力にだけ使う。方策には渡さない（ここでは方策を学習しない）。
 
 測るもの（学習に使っていない局。局単位の 95%）:
 1. 結果の予測の二乗誤差 E(z − v)²。元の V との差 = 新しく説明できた分散（指し継ぎの計測での上限の目安は 0.13）
-2. 方策の勾配の有効 SNR。A を腕ごとの価値で作ったときの、局ごとの勾配の雑音 trΣ と、λ 1・元の V の勾配（偏りの無い基準）
-   への射影から (G·G_mc)² / trΣ を求め、元の V で作った A との比を出す。比 1.5 = 局数を1.5倍にしたのと同じ目安
+2. 方策の勾配の雑音。A を腕ごとの価値で作ったときの、局ごとの勾配の分散の和 trΣ を、元の V で作った A と比べる
+3. 参考: 勾配の有効 SNR。λ 1・元の V の勾配（偏りの無い基準）への射影から (G·G_mc)² / trΣ を求め、元の V との比を出す
+   （比 1.5 = 局数を1.5倍にしたのと同じ目安）。強いネットでは期待勾配が小さく、数千局でも「測れず」になりうるので判定に使わない
 
-判定（回す前に固定）: full が 元の V と obs の両方より二乗誤差で 0.04 以上低く（どちらも 95% の下限が 0 より上）、
-有効 SNR の比が 1.2 以上で 95% の下限が 1 より上なら、本線から枝を出す A/B へ進む。満たさなければここで止める。
+判定（回す前に固定）: truth か full のどちらかが、元の V と obs の両方より二乗誤差で 0.04 以上低く（どちらも 95% の下限が 0 より上）、
+trΣ の比が 1 以下なら、本線から枝を出す A/B へ進む。満たさなければここで止める。
+（`--grad-games 0` で雑音を測っていないときだけは「決められない」。強くなるかは枝の A/B でしか分からない）
 
 途中で止めても同じコマンドで続きから回る（`--out` の checkpoint.pt）。`--eval-only` で評価だけをやり直せる。
 """
@@ -50,11 +55,13 @@ from mmd import player_lambda_returns  # noqa: E402
 from rnad import collect, legal_log_policy, pack_csr, set_precision  # noqa: E402
 
 ARMS = ("obs", "truth", "full")
-PRIMARY = "full"
+JUDGED = ("truth", "full")  # どちらかが門を通れば進む（obs は対照）
 TRUTH_PLANES = 14  # 相手駒の駒種（`VecEnv.truth()` の 1〜14。0 = 空き、−1 = 自駒 は観測で分かる）
 PLY_BANDS = (0, 30, 60, 90)
 MIN_MSE_GAIN = 0.04
-MIN_SNR_RATIO = 1.2
+MAX_NOISE_RATIO = 1.0
+VERDICTS = {"go": "本線から枝を出す A/B へ進む", "stop": "ここで止める",
+            "undecided": "決められない（--eval-only で --grad-games を付けて測り直す）"}
 # 局の乱数の系列を学習と評価で分ける（評価の局を学習で見ない）
 EVAL_SEED = 1_000_000_007
 
@@ -165,10 +172,18 @@ def train_round(critic, opt, batch, v_now, args, device, gen):
     return tot / cnt
 
 
-def lr_at(r, args):
+def make_opt(critic, args):
+    """写した幹と、0 から始める足した入力とで学習率を分ける"""
+    groups = [{"params": [p for p in critic.net.parameters() if p.requires_grad], "base_lr": args.lr}]
+    if critic.extra is not None:
+        groups.append({"params": list(critic.extra.parameters()), "base_lr": args.extra_lr})
+    return torch.optim.Adam(groups, lr=args.lr)
+
+
+def lr_scale(r, args):
     """前半は一定、後半は 1/10 まで線形に下げる（最後の critic の揺れを均す）"""
     x = max(0.0, (r / max(args.rounds, 1) - 0.5) / 0.5)
-    return args.lr * (1.0 - 0.9 * min(x, 1.0))
+    return 1.0 - 0.9 * min(x, 1.0)
 
 
 # ---------------------------------------------------------------- 方策の勾配
@@ -204,12 +219,13 @@ class GradStats:
         out = {}
         for a in self.names:
             rec = dict(full[a])
-            xs = [d[a]["log_snr_ratio"] for d in dels]
-            if rec["log_snr_ratio"] is not None and all(x is not None for x in xs):
+            for key in ("snr_ratio", "tr_ratio"):
+                m, xs = rec.pop(f"log_{key}"), [d[a][f"log_{key}"] for d in dels]
+                if m is None or any(x is None for x in xs):
+                    continue
                 x = np.array(xs)
                 se = math.sqrt((self.K - 1) / self.K * float(((x - x.mean()) ** 2).sum()))
-                m = rec["log_snr_ratio"]
-                rec.update(snr_ratio=math.exp(m), snr_ratio_lo=math.exp(m - 1.96 * se), snr_ratio_hi=math.exp(m + 1.96 * se))
+                rec.update({key: math.exp(m), f"{key}_lo": math.exp(m - 1.96 * se), f"{key}_hi": math.exp(m + 1.96 * se)})
             out[a] = rec
         return out
 
@@ -227,6 +243,7 @@ class GradStats:
             out[a] = {"trSigma": float(tr[i]), "G2": g2, "B_noise": float(tr[i]) / g2 if g2 > 0 else None,
                       "dot_mc": float(U[i, r]),
                       "cos_base": float(U[i, b]) / math.sqrt(g2 * float(U[b, b])) if g2 > 0 and U[b, b] > 0 else None,
+                      "log_tr_ratio": math.log(float(tr[i] / tr[b])),
                       "log_snr_ratio": (2 * math.log(float(U[i, r]) / float(U[b, r])) - math.log(float(tr[i] / tr[b])))
                       if ok else None}
         return out
@@ -273,13 +290,33 @@ def boot(game, x, reps=2000, seed=0):
 
 
 def judge(res):
-    m, g = res["mse"], res["grad"].get(PRIMARY, {})
-    checks = {
-        "二乗誤差（元の V より）": m[PRIMARY]["gain"][0] >= MIN_MSE_GAIN and m[PRIMARY]["gain"][1] > 0,
-        "二乗誤差（obs より）": m[PRIMARY]["gain_vs_obs"][0] >= MIN_MSE_GAIN and m[PRIMARY]["gain_vs_obs"][1] > 0,
-        "有効 SNR": g.get("snr_ratio", 0) >= MIN_SNR_RATIO and g.get("snr_ratio_lo", 0) > 1,
-    }
-    return checks, all(checks.values())
+    """腕ごとの門の合否と、全体の判定。None = 測っていない（不合格とは別）"""
+    checks, arm_verdicts = {}, []
+    for a in JUDGED:
+        m, g = res["mse"][a], res["grad"].get(a, {})
+        c = {"二乗誤差（元の V より）": m["gain"][0] >= MIN_MSE_GAIN and m["gain"][1] > 0,
+             "二乗誤差（obs より）": m["gain_vs_obs"][0] >= MIN_MSE_GAIN and m["gain_vs_obs"][1] > 0,
+             "勾配の雑音": g["tr_ratio"] <= MAX_NOISE_RATIO if "tr_ratio" in g else None}
+        checks[a] = c
+        arm_verdicts.append("stop" if False in c.values() else "undecided" if None in c.values() else "go")
+    return checks, next(v for v in ("go", "undecided", "stop") if v in arm_verdicts)
+
+
+def curve(log_path, parts=8):
+    """学習の途中の「その回の新しい局での二乗誤差が元の V よりどれだけ低いか」を区間ごとに平均した表。
+    最後の区間でもまだ伸びていれば、止める判定は学習が足りないせいかもしれない"""
+    recs = {}
+    for line in open(log_path):
+        d = json.loads(line)
+        recs[d["round"]] = d  # 落ちて続けたときの重なりは後のほうを使う
+    recs = [recs[k] for k in sorted(recs)]
+    out = ["学習の途中（学習に使う前の新しい局で、元の V より減った二乗誤差）", "",
+           "| 回 | " + " | ".join(ARMS) + " |", "| --- " * (len(ARMS) + 1) + "|"]
+    for k in np.array_split(np.arange(len(recs)), min(parts, len(recs))):
+        w = [recs[i]["rows"] for i in k]
+        out.append(f"| {recs[k[0]]['round']}〜{recs[k[-1]]['round']} | " + " | ".join(
+            f"{np.average([recs[i]['mse_base'] - recs[i]['mse_' + a] for i in k], weights=w):+.3f}" for a in ARMS) + " |")
+    return "\n".join(out)
 
 
 def evaluate(net, critics, args, open_kw, device):
@@ -322,26 +359,27 @@ def evaluate(net, critics, args, open_kw, device):
         k = (r["ply"] >= lo) & (r["ply"] < hi)
         if k.any():
             res["bands"][str(lo)] = {"rows": int(k.sum()), **{a: float(se[a][k].mean()) for a in se}}
-    res["checks"], res["pass"] = judge(res)
+    res["checks"], res["verdict"] = judge(res)
     return res
 
 
 def show(res):
     f = lambda t: f"{t[0]:+.3f}（{t[1]:+.3f}〜{t[2]:+.3f}）"
     out = [f"## 評価（{res['games']}局・{res['rows']}行、勾配 {res['grad_games']}局）", "",
-           "| 価値 | 二乗誤差 | 元の V より減った分（95%） | obs より減った分（95%） | A の標準偏差 | 有効 SNR の比（95%） | B_noise |",
-           "| --- | --- | --- | --- | --- | --- | --- |"]
+           "| 価値 | 二乗誤差 | 元の V より減った分（95%） | obs より減った分（95%） | A の標準偏差 | 勾配の雑音 trΣ の比（95%） | 有効 SNR の比（95%） | B_noise |",
+           "| --- | --- | --- | --- | --- | --- | --- | --- |"]
     for a, m in res["mse"].items():
         g = res["grad"].get(a, {})
-        snr = (f"{g['snr_ratio']:.2f}（{g['snr_ratio_lo']:.2f}〜{g['snr_ratio_hi']:.2f}）" if "snr_ratio" in g else "測れず")
+        ratio = lambda k: f"{g[k]:.2f}（{g[k + '_lo']:.2f}〜{g[k + '_hi']:.2f}）" if k in g else "測れず"
         bn = f"{g['B_noise']:.0f}" if g.get("B_noise") else "–"
         out.append(f"| {'元の V' if a == 'base' else a} | {m['mse']:.3f} | {f(m['gain']) if 'gain' in m else '–'} | "
-                   f"{f(m['gain_vs_obs']) if 'gain' in m else '–'} | {res['adv_sd'][a]:.3f} | {snr} | {bn} |")
+                   f"{f(m['gain_vs_obs']) if 'gain' in m else '–'} | {res['adv_sd'][a]:.3f} | {ratio('tr_ratio')} | {ratio('snr_ratio')} | {bn} |")
     names = list(res["mse"])
     out += ["", "手数帯（受理手）ごとの二乗誤差", "", "| 手数 | 行 | " + " | ".join(names) + " |", "| --- " * (len(names) + 2) + "|"]
     out += [f"| {lo}〜 | {b['rows']} | " + " | ".join(f"{b[a]:.3f}" for a in names) + " |" for lo, b in res["bands"].items()]
-    out += ["", *[f"- {'○' if ok else '×'} {k}" for k, ok in res["checks"].items()],
-            "", f"**判定: {'本線から枝を出す A/B へ進む' if res['pass'] else 'ここで止める'}**"]
+    out += ["", *[f"- {'測れず' if ok is None else '○' if ok else '×'} {k}" for a, c in res["checks"].items()
+                for k, ok in [(f"{a}: {k}", ok) for k, ok in c.items()]],
+            "", f"**判定: {VERDICTS[res['verdict']]}**"]
     return "\n".join(out)
 
 
@@ -358,12 +396,13 @@ def parse_args(argv=None):
     ap.add_argument("--games", type=int, default=256, help="1回に集める局数")
     ap.add_argument("--steps", type=int, default=8, help="1周の Adam の歩数")
     ap.add_argument("--epochs", type=int, default=2)
-    ap.add_argument("--lr", type=float, default=3e-4)
+    ap.add_argument("--lr", type=float, default=1e-4, help="写した幹の学習率（3e-4 以上は学習の初めに元の V より悪くなった）")
+    ap.add_argument("--extra-lr", type=float, default=3e-4, help="足した入力の畳み込みの学習率（1e-3 では full が学習の初めに大きく悪くなった）")
     ap.add_argument("--max-grad-norm", type=float, default=0.5)
     ap.add_argument("--td-lambda", type=float, default=0.8, help="価値の目標の λ（本線と同じ）")
     ap.add_argument("--gae-lambda", type=float, default=0.5, help="評価で A を作る λ（本線と同じ）")
     ap.add_argument("--eval-games", type=int, default=2048)
-    ap.add_argument("--grad-games", type=int, default=2048, help="勾配を測る局数（評価の局の先頭から。0 = 測らない）")
+    ap.add_argument("--grad-games", type=int, default=1024, help="勾配を測る局数（評価の局の先頭から。0 = 測らない）")
     ap.add_argument("--blocks", type=int, default=16, help="勾配の誤差を出す局の組の数")
     ap.add_argument("--chunk", type=int, default=2048)
     ap.add_argument("--seed", type=int, default=0)
@@ -374,7 +413,7 @@ def parse_args(argv=None):
 
 
 # 途中から続けるときに変わっていてはいけない設定
-RESUME_KEYS = ("rounds", "games", "steps", "epochs", "lr", "max_grad_norm", "td_lambda", "open_weight", "seed")
+RESUME_KEYS = ("rounds", "games", "steps", "epochs", "lr", "extra_lr", "max_grad_norm", "td_lambda", "open_weight", "seed")
 
 
 def main(argv=None):
@@ -396,7 +435,7 @@ def main(argv=None):
         c.net.requires_grad_(True)
         for m in (c.net.p1, c.net.p1_bn, c.net.p2):
             m.requires_grad_(False)
-    opts = {a: torch.optim.Adam([p for p in c.parameters() if p.requires_grad], lr=args.lr) for a, c in critics.items()}
+    opts = {a: make_opt(c, args) for a, c in critics.items()}
     start, ck_path = 0, out / "checkpoint.pt"
     if ck_path.exists():
         ck = torch.load(ck_path, map_location=device, weights_only=True)
@@ -422,13 +461,13 @@ def main(argv=None):
         batch = collect_games(net, args.games, args.seed * 100_003 + r, open_kw, device)
         t1 = time.time()
         # 学習に使う前に、この batch での予測を記録する（毎回新しい局なので、そのまま検証になる）
-        rec = {"round": r, "rows": len(batch["z"]), "lr": lr_at(r, args),
+        rec = {"round": r, "rows": len(batch["z"]), "lr": args.lr * lr_scale(r, args),
                "mse_base": float(((batch["z"] - batch["v_actor"]) ** 2).mean())}
         for a, c in critics.items():
             v = values(c, batch, device, args.chunk)
             rec[f"mse_{a}"] = float(((batch["z"] - v) ** 2).mean())
             for g in opts[a].param_groups:
-                g["lr"] = rec["lr"]
+                g["lr"] = g["base_lr"] * lr_scale(r, args)
             # ミニバッチの並びは腕によらず同じ
             gen = torch.Generator().manual_seed(args.seed * 100_003 + r)
             rec[f"loss_{a}"] = train_round(c, opts[a], batch, v, args, device, gen)
@@ -442,7 +481,7 @@ def main(argv=None):
     res = evaluate(net, critics, args, open_kw, device)
     res["cond"] = cond
     (out / "result.json").write_text(json.dumps(res, indent=1, ensure_ascii=False))
-    text = show(res)
+    text = show(res) + "\n\n" + curve(out / "log.jsonl")
     (out / "report.md").write_text(text + "\n")
     print(text, flush=True)
 
