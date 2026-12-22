@@ -50,7 +50,8 @@ EXTRA_FLAGS = {"opp_hand_planes": "opp_hand", "opp_foul_planes": "opp_fouls", "k
                "opp_board_planes": "opp_board", "checkers8_planes": "checkers8",
                "checker_memo8_planes": "checker_memo8", "king_tight6_planes": "king_tight6",
                "hand_total_planes": "hand_total", "king_free_planes": "king_free",
-               "opp_seq_planes": "opp_seq", "king_tight9_planes": "king_tight9"}
+               "opp_seq_planes": "opp_seq", "king_tight9_planes": "king_tight9",
+               "move_foul_planes": "move_fouls", "carried_block_planes": "carried_block"}
 # エラーメッセージに出すフラグの一覧
 EXTRA_FLAG_NAMES = " / ".join("--" + f.replace("_", "-") for f in EXTRA_FLAGS)
 
@@ -132,6 +133,11 @@ def add_extra_flags(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--king-tight9-planes", action="store_true",
                     help="v10: 相手玉がいうるマスの締めた版の規則 1〜9（1枚。173番の部分集合）を入力に使う。"
                          "173番・152番・124番・89番は読まなくなる")
+    ap.add_argument("--move-foul-planes", action="store_true",
+                    help="v11: 過去の手番の盤上の駒の移動の反則を移動元のマスに向きごとに（36枚。[王手中でない手番, 王手中の手番] × "
+                         "[向き8つの鮮度, 向き8つの距離 ÷ 8, 桂の2方向の鮮度]。反則した駒が動いた・取られたら消す）を入力に使う")
+    ap.add_argument("--carried-block-planes", action="store_true",
+                    help="v11: 持ち越した遮り（1枚。原因が間の駒に絞れた飛び駒の反則の間のマスに 1/マス数 × 鮮度）を入力に使う")
     ap.add_argument("--king-line-planes", action="store_true",
                     help="v6: 自玉の筋（2枚。8方向に最初の自駒の手前までのマス / その最初の自駒で、先に自駒でないマスが"
                          "続くもの = ピンされうる駒）を入力に使う")
