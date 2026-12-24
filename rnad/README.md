@@ -56,6 +56,7 @@ ARENA_MATCH_SEED=20260927 cargo run --release --bin arena -- 100 "rl_policy:<pol
 | `openings.py` | 序盤の強制の定跡ブック（tsuitate-bot の `joseki.json` の形式）の読み込み・系統ごとの重み・env へ渡す引数・ログの監視値（`train_rnad.py --open-book`） |
 | `opening_eval.py` | 序盤の多様さ（`entropy`: 初期局面の方策・最初の k 手の並びのエントロピー）と、序盤を強制した対局（`robust`: 相手 / 自分 / 両者の序盤を定跡に強制したときの得点・接触の前の反則を系統ごとに） |
 | `gradsnr.py` | 学習なしの診断: 変種（クリップ・1/μ の上限・PG）ごとの局ごとの勾配の分散・期待勾配・雑音のスケール |
+| `critic.py` | 方策とは別に持つ価値ネット（観測だけ / 観測＋真実の相手駒 / ＋相手の直近の観測）。学習で A を計算するためだけに使う（`--critic`、`truth_critic.py`） |
 | `truth_critic.py` | 真実の盤面も見る価値ネット（学習時だけの critic）を MMD の A に使う前の見切り: 方策を固定した自己対局で critic だけを学習し、元の V・観測だけの対照と、結果の予測の二乗誤差と方策の勾配の有効 SNR を比べて合否を出す（checkpoint から再開できる） |
 | `bench_update.py` | 1更新の壁時計（従来 / `--packed` / 連続 / `--pipeline`）と、packed の勾配の一致。`--collect-arms` / `--update-arms` で `--fast-collect` / `--device-batch` / `--fused` を同じ batch・同じ乱数のペアで測り、結果がビット単位で同じかも出す（`--step` で α を選ぶ・`--precision`）。更新の腕・`--mmd-arms` に `+compile` を付けると `torch.compile` の腕（勾配・ログの値の相対誤差とウォームアップの秒も出す。mode は `--compile`、ループは `--loop-compile`） |
 | `distill.py` | 方策ネットを小さいネットへ蒸留する（CPU の代理 P2 の出発点） |
@@ -240,6 +241,14 @@ R-NaD の checkpoint から続ける（net ← 現在のネット、ターゲッ
   設定の食い違いで止まる。続きとして回すなら `--override-config` を付ける（補助ヘッドはその時点で新しく作る）。A/B なら
   `--init` で新しい run（別の `--out`）を始めれば要らない。区分の数（12）は tsuitate-bot と `model.NUM_MOVE_CLASSES` の2か所に
   あり、合わないと起動時に止まる
+- `--critic obs|truth`: **A を計算する価値を、方策とは別の価値ネットから取る**（2026-12-25）。`truth` は観測に加えて真実の
+  相手駒（駒種ごとの 14枚）を読み、`obs` は観測だけ（別に持つこと自体の効きを分ける対照）。大きさは方策のネットと同じで、毎更新、
+  自分の価値で作った TD(λ) へ全行で学ぶ（学習率・歩数・周回・クリップは方策と同じ）。**変わるのは A だけ**: 方策のネットの入力・
+  損失・価値の頭の学び方は従来と同じで、書き出す重みにも入らない（Rust の推論・凍結版は不変）。ログに `critic_mse` と `own_mse`
+  （学習に使う前の critic / 方策のネットの価値の頭の、報酬の合計への二乗誤差）・`loss_critic`・`critic_sec` が出る。
+  `truth` は `--fast-collect`・`--pipeline` とは使えない。小さい規模の A/B は `input_ab.py` の腕 `v11` / `v11obs` / `v11truth`。
+  育ったネットを固定して critic だけを学習した見切り（`truth_critic.py`、2026-12-23）では、二乗誤差は 0.022 しか下がらず勾配の
+  雑音も減らなかった。この引数は「ゼロから一緒に育てたらどうか」を見るためのもの（`tests/test_critic.py`）
 - `--aux-escape [W]`: **自玉の逃げ場を当てる補助ヘッド**（2026-11-27）。幹の上に出力8本の頭（`model.KingEscapeHead`）を付け、
   手番側の玉の周り8マス（手番側から見た前左・前・前右・左・右・後左・後・後右）のそれぞれについて「真実の盤面で玉がそこへ
   動けるか」（`Position::is_legal`。相手の駒を取る手を含む）を二値交差エントロピーで当てさせ、× W を損失に足す（価値の損失と

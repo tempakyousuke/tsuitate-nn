@@ -16,7 +16,7 @@ tsuitate-bot の `.github/workflows/input-ab.yml` が使う（対局での比較
 tsuitate-bot の arena で総当たりにして比べる。**この大きさで入力の差が出るかどうか自体が未検証**なので、まず答えの
 分かっている組（v4 と v5。本番の大きさでは v5 が強い）で、差が再現するかを見るのに使う。
 
-- 腕の名前 `v1`〜`v11` は入力の版（下の `ARMS`）。`--arm 名前='引数'` で好きな組み合わせを足せる
+- 腕の名前 `v1`〜`v11` は入力の版（下の `ARMS`）。`v11obs` / `v11truth` は v11 に別の価値ネットを足した腕（`--critic`）。`--arm 名前='引数'` で好きな組み合わせを足せる
 - 出力は `<root>/<腕>_s<seed>/`（train_rnad.py の出力そのまま。`current_<更新>.bin` が比べる重み）
 - `--time-limit` 秒を過ぎたら回している run を止めて終わる（CI のジョブの上限の手前で止め、続きは次のジョブで回す）
 """
@@ -49,6 +49,9 @@ ARMS = {"v1": "--planes 86", "v2": "--planes 91", "v3": f"--planes 91 {V3}", "v4
         "v5": f"--planes 91 {V5}", "v6": f"--planes 91 {V6}", "v7": f"--planes 91 {V7}",
         "v8": f"--planes 91 {V8}", "v9": f"--planes 91 {V9}",
         "v10": f"--planes 91 {V10}", "v11": f"--planes 91 {V11}"}
+# 入力は v11 のまま、A を計算する価値を方策とは別のネットから取る腕（mmd.MMDConfig.critic）。v11obs は観測だけ
+# （別に持つこと自体の効き）、v11truth は真実の相手駒も見る。対照は v11
+ARMS.update(v11obs=f"{ARMS['v11']} --critic obs", v11truth=f"{ARMS['v11']} --critic truth")
 
 # 縮めた学習の設定。型は scratch の系列（tsuitate-bot の docs/frozen-versions.md の rl_scratch_v1 / rl_scratch5_v1）、
 # 大きさと MMD の歩数は相手を固定した小さい学習（takeoff.py の COMMON）と同じ。整形は最後まで切らない（短いので）
@@ -220,12 +223,12 @@ def cmd_run(args):
 
 def cmd_status(args):
     root = pathlib.Path(args.root)
-    print("| run | 更新 | 書き出し済み | 1更新の秒 | 手数 | 1局の反則/側 | 方策のエントロピー |")
-    print("| --- | --- | --- | --- | --- | --- | --- |")
+    print("| run | 更新 | 書き出し済み | 1更新の秒 | 手数 | 1局の反則/側 | 方策のエントロピー | 予測の誤差 価値の頭 / critic |")
+    print("| --- | --- | --- | --- | --- | --- | --- | --- |")
     for name, seed, d in runs_in(root):
         rows = read_log(d)
         if not rows:
-            print(f"| {d.name} | 0 | – | – | – | – | – |")
+            print(f"| {d.name} | 0 | – | – | – | – | – | – |")
             continue
         tail = rows[-args.window:]
 
@@ -236,7 +239,8 @@ def cmd_status(args):
         sec = mean("collect_sec") + mean("update_sec")
         ex = exported_steps(d)
         print(f"| {d.name} | {rows[-1]['step']} | {ex[-1] if ex else '–'} | {sec:.1f} | {mean('plies'):.0f} | "
-              f"{mean('fouls_per_side'):.2f} | {mean('entropy_mean'):.2f} |")
+              f"{mean('fouls_per_side'):.2f} | {mean('entropy_mean'):.2f} | "
+              + (f"{mean('own_mse'):.3f} / {mean('critic_mse'):.3f} |" if "critic_mse" in tail[-1] else "– |"))
 
 
 def common_step(root: pathlib.Path):

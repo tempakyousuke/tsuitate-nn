@@ -215,6 +215,8 @@ def check_algo_args(ap, args):
             raise SystemExit("--aux-class は --algo mmd のときだけ使う（R-NaD の学習器には付けていない）")
         if args.aux_escape > 0:
             raise SystemExit("--aux-escape は --algo mmd のときだけ使う（R-NaD の学習器には付けていない）")
+        if args.critic:
+            raise SystemExit("--critic は --algo mmd のときだけ使う（R-NaD の学習器には付けていない）")
         given = distill_flags_given(args)
         if given:
             raise SystemExit(f"{' '.join(given)} は --algo mmd のときだけ使う（R-NaD の学習器には付けていない）")
@@ -228,6 +230,8 @@ def check_algo_args(ap, args):
     if bad:
         raise SystemExit(f"--algo mmd では使えない: {' '.join(bad)}（学習率は --mmd-lr、1つの batch を何周するかは "
                          "--mmd-epochs。報酬を足すなら --shape / --lose-len。docs/rl-learning-speed.md 10節）")
+    if args.critic == "truth" and (args.fast_collect or args.pipeline):
+        raise SystemExit("--critic truth は --fast-collect / --pipeline とは使えない（速い収集は真実の盤面を記録しない）")
     if args.league and "turn" in (args.mmd_lambda_unit, args.mmd_gae_lambda_unit):
         # 相手を固定した局（docs/rl-fixed-opponent.md）。Rust の評価モードでは学習側の行が毎時刻続くので、
         # 「次の時刻に同じ側が指す = 反則」で反則を見る turn は取り違える（turn+check は観測から読むので使える）
@@ -246,6 +250,7 @@ def check_algo_args(ap, args):
             max_grad_norm=args.mmd_max_grad_norm, adam_b1=args.mmd_adam_b1, value_warmup=args.mmd_value_warmup,
             adv_norm=args.mmd_adv_norm, aux_class=(args.aux_class if args.aux_class > 0 else None),
             aux_escape=(args.aux_escape if args.aux_escape > 0 else None),
+            critic=(args.critic or None),
             **distill_overrides(args),
             target_avg=args.target_avg)
     except ValueError as e:
@@ -333,6 +338,9 @@ def main() -> None:
                     help="（--algo mmd）自玉の逃げ場（玉の周り8マスのそれぞれへ真実の盤面で動けるか）を当てる補助ヘッドの"
                          f"損失の重み（0 = 使わない。値を省くと {AUX_ESCAPE_DEFAULT}。報酬・方策の目的は変えない。"
                          "ラベルは tsuitate-bot の VecEnv.king_escape）")
+    ap.add_argument("--critic", choices=["obs", "truth"], default="",
+                    help="（--algo mmd）A を計算する価値を、方策とは別の価値ネットから取る（学習のときだけ使う。書き出す重みには"
+                         "入らない）。obs = 観測だけ（対照）/ truth = 観測 ＋ 真実の相手駒（--fast-collect / --pipeline とは使えない）")
     dg = ap.add_argument_group("オンポリシー蒸留（--algo mmd のときだけ。rnad/README.md）")
     dg.add_argument("--distill-teacher", default="",
                     help="教師のネット: 凍結版の名前（rl_*。--frozen-models/<名前>.bin）・書き出した重み（.bin）・checkpoint"
@@ -1198,7 +1206,7 @@ def main() -> None:
                             nyugyoku_win_only=args.nyugyoku_cond == "win",
                             opponents=(None if league_games is None else [None] * n_self + league_games),
                             opp_nets=(opp_nets if league_games is not None else None),
-                            truth=cfg.aux_truth > 0, move_class=args.aux_class > 0, king_escape=args.aux_escape > 0,
+                            truth=cfg.aux_truth > 0 or args.critic == "truth", move_class=args.aux_class > 0, king_escape=args.aux_escape > 0,
                             compact_legal=args.compact_legal, fast=args.fast_collect,
                             actor_extras=args.algo == "mmd", shaping=shape, shape_mult=shape_mult,
                             watch_signals=watch_signals,

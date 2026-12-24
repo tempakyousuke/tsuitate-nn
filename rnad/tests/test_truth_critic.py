@@ -31,11 +31,6 @@ def net():
     return PolicyValueNet(8, 1).eval().requires_grad_(False)
 
 
-def trainable(critic):
-    critic.net.requires_grad_(True)
-    return critic
-
-
 NET = net()
 BATCH = tc.collect_games(NET, 12, 5, {}, DEV)
 
@@ -73,8 +68,8 @@ def check_learns_from_truth_only():
     left = {}
     for arm in ("obs", "truth"):
         torch.manual_seed(0)
-        c = trainable(tc.Critic(NET, arm).eval())
-        opt = torch.optim.Adam([p for p in c.parameters() if p.requires_grad], lr=5e-3)
+        c = tc.Critic(NET, arm).eval()
+        opt = torch.optim.Adam(c.trainable(), lr=5e-3)
         rows = train.nonzero().squeeze(1)
         for _ in range(200):
             mb = rows[torch.randperm(len(rows))[:256]]

@@ -40,6 +40,10 @@ def must_fail(fn, *args):
 def check_arms():
     flags = {a: {x for x in v.split() if x.startswith("--") and x != "--planes"} for a, v in input_ab.ARMS.items()}
     known = {"--" + n.replace("_", "-") for n in EXTRA_FLAGS}
+    # 別の価値ネットの腕は、入力は v11 のまま --critic だけが違う
+    for c in ("obs", "truth"):
+        assert flags.pop(f"v11{c}") == flags["v11"] | {"--critic"}
+        assert input_ab.ARMS[f"v11{c}"] == f"{input_ab.ARMS['v11']} --critic {c}"
     for a, f in flags.items():
         assert f <= known, (a, f - known)
     assert flags["v1"] == flags["v2"] == set()

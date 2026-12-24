@@ -33,7 +33,6 @@ trΣ の比が 1 以下なら、本線から枝を出す A/B へ進む。満た�
 """
 
 import argparse
-import copy
 import json
 import math
 import os
@@ -43,20 +42,19 @@ import time
 
 import numpy as np
 import torch
-import torch.nn as nn
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import tsuitate_rl  # noqa: E402
 
 import openings  # noqa: E402
+from critic import TRUTH_PLANES, Critic, critic_input, values  # noqa: E402,F401
 from export_weights import fingerprint, read as read_weights  # noqa: E402
 from mmd import player_lambda_returns  # noqa: E402
 from rnad import collect, legal_log_policy, pack_csr, set_precision  # noqa: E402
 
 ARMS = ("obs", "truth", "full")
 JUDGED = ("truth", "full")  # どちらかが門を通れば進む（obs は対照）
-TRUTH_PLANES = 14  # 相手駒の駒種（`VecEnv.truth()` の 1〜14。0 = 空き、−1 = 自駒 は観測で分かる）
 PLY_BANDS = (0, 30, 60, 90)
 MIN_MSE_GAIN = 0.04
 MAX_NOISE_RATIO = 1.0
@@ -64,40 +62,6 @@ VERDICTS = {"go": "本線から枝を出す A/B へ進む", "stop": "ここで�
             "undecided": "決められない（--eval-only で --grad-games を付けて測り直す）"}
 # 局の乱数の系列を学習と評価で分ける（評価の局を学習で見ない）
 EVAL_SEED = 1_000_000_007
-
-
-# ---------------------------------------------------------------- critic
-
-
-class Critic(nn.Module):
-    """固定したネットの幹と価値の頭の写し ＋ 足す入力の畳み込み（0 で始める）"""
-
-    def __init__(self, net, arm):
-        super().__init__()
-        self.arm = arm
-        self.net = copy.deepcopy(net)
-        for m in (self.net.p1, self.net.p1_bn, self.net.p2):  # 方策の頭は使わない
-            m.requires_grad_(False)
-        n = extra_planes(arm, net.config["planes"])
-        self.extra = nn.Conv2d(n, net.config["channels"], 3, padding=1, bias=False) if n else None
-        if self.extra is not None:
-            nn.init.zeros_(self.extra.weight)
-
-    def forward(self, obs, extra=None):
-        net = self.net
-        x = obs if net.in_off is None else obs.masked_fill(net.in_off, 0)
-        x = net.stem_bn(net.stem(x))
-        if self.extra is not None:
-            x = x + self.extra(extra)
-        x = torch.relu(x)
-        for b in net.blocks:
-            x = b(x)
-        v = torch.relu(net.v1_bn(net.v1(x))).flatten(1)
-        return torch.tanh(net.v_fc2(torch.relu(net.v_fc1(v)))).squeeze(1)
-
-
-def extra_planes(arm, planes):
-    return {"obs": 0, "truth": TRUTH_PLANES, "full": TRUTH_PLANES + planes}[arm]
 
 
 def last_opponent_row(batch):
@@ -111,30 +75,6 @@ def last_opponent_row(batch):
         out[i] = last[b[i], 1 - side[i]]
         last[b[i], side[i]] = i
     return torch.from_numpy(out)
-
-
-def critic_input(batch, rows, arm, device):
-    """(観測, 足す入力)。向きはどちらもその行の手番側"""
-    obs = batch["obs"][rows].to(device).float()
-    if arm == "obs":
-        return obs, None
-    lab = batch["truth"][rows].to(device).long()
-    ex = torch.zeros(len(rows), TRUTH_PLANES + 1, 81, device=device)
-    ex.scatter_(1, lab.clamp(min=0)[:, None], 1.0)
-    ex = ex[:, 1:].view(-1, TRUTH_PLANES, 9, 9)
-    if arm == "full":
-        j = batch["opp_row"][rows]
-        o = batch["obs"][j.clamp(min=0)].to(device).float().flip(-1, -2)
-        o = o * (j >= 0).to(device).view(-1, 1, 1, 1)
-        ex = torch.cat([ex, o], 1)
-    return obs, ex
-
-
-@torch.no_grad()
-def values(critic, batch, device, chunk=2048):
-    n = len(batch["action"])
-    return torch.cat([critic(*critic_input(batch, torch.arange(i, min(i + chunk, n)), critic.arm, device)).float().cpu()
-                      for i in range(0, n, chunk)])
 
 
 # ---------------------------------------------------------------- 収集
@@ -157,7 +97,7 @@ def train_round(critic, opt, batch, v_now, args, device, gen):
     """1回分の batch で epochs × steps 歩。目標は本線の価値と同じ TD(λ)（このcritic 自身の価値で作る）"""
     g = player_lambda_returns(batch, v_now, args.td_lambda)
     n, tot, cnt = len(g), 0.0, 0
-    params = [p for p in critic.parameters() if p.requires_grad]
+    params = critic.trainable()
     for _ in range(args.epochs):
         for mb in torch.tensor_split(torch.randperm(n, generator=gen), args.steps):
             opt.zero_grad(set_to_none=True)
@@ -431,10 +371,6 @@ def main(argv=None):
     cond = {**{k: getattr(args, k) for k in RESUME_KEYS}, "weights": fingerprint(args.weights), "book": book_sha}
 
     critics = {a: Critic(net, a).to(device).eval() for a in ARMS}
-    for c in critics.values():
-        c.net.requires_grad_(True)
-        for m in (c.net.p1, c.net.p1_bn, c.net.p2):
-            m.requires_grad_(False)
     opts = {a: make_opt(c, args) for a, c in critics.items()}
     start, ck_path = 0, out / "checkpoint.pt"
     if ck_path.exists():
