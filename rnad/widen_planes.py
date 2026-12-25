@@ -141,12 +141,12 @@ def add_extra_flags(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--carried-block-planes", action="store_true",
                     help="v11: 持ち越した遮り（1枚。原因が間の駒に絞れた飛び駒の反則の間のマスに 1/マス数 × 鮮度）を入力に使う")
     ap.add_argument("--empty-fresh-planes", action="store_true",
-                    help="v12: 空と確かめたマスの鮮度（1枚。自駒がいた・通り抜けた・着地したマスに 0.95^手数）を入力に使う")
+                    help="v11: 空と確かめたマスの鮮度（1枚。自駒がいた・通り抜けた・着地したマスに 0.95^手数）を入力に使う")
     ap.add_argument("--seen-fresh-planes", action="store_true",
-                    help="v12: 相手の駒を最後に見たマスの鮮度（1枚。自駒を取られたマスと、反則から相手の駒がいると確定した"
+                    help="v11: 相手の駒を最後に見たマスの鮮度（1枚。自駒を取られたマスと、反則から相手の駒がいると確定した"
                          "マスに 0.95^手数）を入力に使う")
     ap.add_argument("--check-resolve-planes", action="store_true",
-                    help="v12: 王手が消える見込み（2枚。王手中だけ、玉以外の駒がそのマスへ行けば王手が消える割合 / 王手駒の"
+                    help="v11: 王手が消える見込み（2枚。王手中だけ、玉以外の駒がそのマスへ行けば王手が消える割合 / 王手駒の"
                          "候補が隣か桂の位置にある割合）を入力に使う")
     ap.add_argument("--king-line-planes", action="store_true",
                     help="v6: 自玉の筋（2枚。8方向に最初の自駒の手前までのマス / その最初の自駒で、先に自駒でないマスが"
