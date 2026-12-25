@@ -755,8 +755,10 @@ class MMDLearner:
             if cfg.critic == "truth" and "truth" not in batch:
                 raise ValueError("critic truth には collect(..., truth=True) の batch が要る")
             self._ensure_critic()
+            # device_batch なら観測と真実を1回だけ送る（値は同じ。方策の更新の行を置く前に放す）
+            cb = ({**batch, **{k: batch[k].to(dev) for k in ("obs", "truth") if k in batch}} if self.device_batch else batch)
             with self._critic_autocast():
-                v_c = critic_values(self.critic, batch, dev, cfg.chunk)
+                v_c = critic_values(self.critic, cb, dev, cfg.chunk)
             g_c = player_lambda_returns(batch, v_c, cfg.td_lambda, cfg.lambda_unit)
             # 見張り: この batch で学習する前の予測の、報酬の合計（λ 1。価値によらない）に対する二乗誤差。own = 方策のネットの価値の頭
             mc = player_lambda_returns(batch, v_act, 1.0)
@@ -765,7 +767,8 @@ class MMDLearner:
             critic_info["critic_adv"] = float(v_a is v_c)
             adv = player_lambda_returns(batch, v_a, cfg.gae_lambda, gae_unit) - v_a
             t_critic = time.time()
-            critic_info["loss_critic"] = self._train_critic(batch, g_c, lr)
+            critic_info["loss_critic"] = self._train_critic(cb, g_c, lr)
+            del cb
             critic_info["critic_sec"] = time.time() - t_critic
         else:
             g_a = (g_td if cfg.gae_lambda == cfg.td_lambda and gae_unit == cfg.lambda_unit

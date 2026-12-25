@@ -232,8 +232,6 @@ def check_algo_args(ap, args):
     if bad:
         raise SystemExit(f"--algo mmd では使えない: {' '.join(bad)}（学習率は --mmd-lr、1つの batch を何周するかは "
                          "--mmd-epochs。報酬を足すなら --shape / --lose-len。docs/rl-learning-speed.md 10節）")
-    if args.critic == "truth" and (args.fast_collect or args.pipeline):
-        raise SystemExit("--critic truth は --fast-collect / --pipeline とは使えない（速い収集は真実の盤面を記録しない）")
     if args.league and "turn" in (args.mmd_lambda_unit, args.mmd_gae_lambda_unit):
         # 相手を固定した局（docs/rl-fixed-opponent.md）。Rust の評価モードでは学習側の行が毎時刻続くので、
         # 「次の時刻に同じ側が指す = 反則」で反則を見る turn は取り違える（turn+check は観測から読むので使える）
@@ -335,14 +333,14 @@ def main() -> None:
                     help="真実の盤面を予測する補助ヘッドの損失の重み（0 = 使わない。報酬・方策の目的は変えない）")
     ap.add_argument("--aux-class", type=float, default=0.0,
                     help="（--algo mmd）手の区分ごとの期待値を予測する補助ヘッドの損失の重み（0 = 使わない。報酬・方策の"
-                         "目的は変えない。区分は tsuitate-bot の rl::move_class。--fast-collect / --pipeline とは使えない）")
+                         "目的は変えない。区分は tsuitate-bot の rl::move_class）")
     ap.add_argument("--aux-escape", type=float, nargs="?", const=AUX_ESCAPE_DEFAULT, default=0.0, metavar="W",
                     help="（--algo mmd）自玉の逃げ場（玉の周り8マスのそれぞれへ真実の盤面で動けるか）を当てる補助ヘッドの"
                          f"損失の重み（0 = 使わない。値を省くと {AUX_ESCAPE_DEFAULT}。報酬・方策の目的は変えない。"
                          "ラベルは tsuitate-bot の VecEnv.king_escape）")
     ap.add_argument("--critic", choices=["obs", "truth"], default="",
                     help="（--algo mmd）A を計算する価値を、方策とは別の価値ネットから取る（学習のときだけ使う。書き出す重みには"
-                         "入らない）。obs = 観測だけ（対照）/ truth = 観測 ＋ 真実の相手駒（--fast-collect / --pipeline とは使えない）")
+                         "入らない）。obs = 観測だけ（対照）/ truth = 観測 ＋ 真実の相手駒")
     ap.add_argument("--critic-adv", choices=["always", "auto"], default=None,
                     help="（--critic と一緒に）A に critic を使い始める時期。always = 最初から（既定）/ auto = 予測の誤差が方策の"
                          "ネットの価値の頭より小さくなるまでは横で学ばせるだけ（--distill-teacher と一緒に使うとき用）")
@@ -1019,7 +1017,7 @@ def main() -> None:
                      if n_self else None), device,
             seed=args.seed * 1_000_003 + 17 + learner.step_count, compact_legal=args.compact_legal,
             fast=args.fast_collect, actor_extras=args.algo == "mmd", shaping=shape, watch_signals=watch_signals,
-            move_class=args.aux_class > 0, king_escape=args.aux_escape > 0)
+            move_class=args.aux_class > 0, king_escape=args.aux_escape > 0, truth=args.critic == "truth")
 
         def pipe_shape_mult(step):
             """step で使う batch の整形の倍率（--pipeline なしと同じく「その batch を使う step」で決める）"""

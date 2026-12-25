@@ -1323,7 +1323,7 @@ def collect(env, net, device, max_steps=260, nyugyoku_lambda=0.0, nyugyoku_mode=
     `fast` とは一緒に使えない
 
     `fast="py"` / `"rust"` は**同じ batch をビット単位で同じに作る、CPU の仕事を減らした経路**（`_collect_fast`。
-    docs/rl-learning-speed.md「さらに速くする」の S1）。自己対局（opponents なし）・入玉ボーナスなし・truth なし・
+    docs/rl-learning-speed.md「さらに速くする」の S1）。自己対局（opponents なし）・入玉ボーナスなし・
     `compact_legal=True` に限る（報酬の整形と信号の監視は使える）。"rust" は `VecEnv.observe_alive_f16_csr`（rl-env を作り直した tsuitate_rl）を使う
     """
     if actor_extras and not compact_legal:
@@ -1332,8 +1332,8 @@ def collect(env, net, device, max_steps=260, nyugyoku_lambda=0.0, nyugyoku_mode=
     if fast:
         if fast not in ("py", "rust"):
             raise ValueError(f"fast {fast!r}（'py' か 'rust'）")
-        if opponents is not None or nyugyoku_lambda != 0 or truth or not compact_legal:
-            raise ValueError("collect(fast=...) は自己対局（opponents なし）・入玉ボーナスなし・truth なし・"
+        if opponents is not None or nyugyoku_lambda != 0 or not compact_legal:
+            raise ValueError("collect(fast=...) は自己対局（opponents なし）・入玉ボーナスなし・"
                              "compact_legal=True に限る")
         if fast == "rust" and not all(hasattr(e, "observe_alive_f16_csr") for e in getattr(env, "envs", [env])):
             raise ValueError("collect(fast='rust') には VecEnv.observe_alive_f16_csr が要る（tsuitate-bot の rl-env を"
@@ -1343,7 +1343,7 @@ def collect(env, net, device, max_steps=260, nyugyoku_lambda=0.0, nyugyoku_mode=
             env.reset()  # 整形の基準（収集の頭の信号）は reset の後に読む
             shape_run = _start_shape_run(env, shaping, shape_mult)
         return _collect_fast(env, net, device, max_steps, generator, rust=fast == "rust", extras=actor_extras,
-                             shape_run=shape_run, move_class=move_class, king_escape=king_escape)
+                             shape_run=shape_run, move_class=move_class, king_escape=king_escape, truth=truth)
     env.reset()
     B = env.num_envs
     obs_l, legal_l, act_l, mu_l, t_l, b_l, truth_l = [], [], [], [], [], [], []
@@ -1529,8 +1529,8 @@ def _shape_step(shape_run, env, done, rew):
 
 @torch.no_grad()
 def _collect_fast(env, net, device, max_steps, generator, rust, extras=False, shape_run=None, move_class=False,
-                  king_escape=False):
-    """`collect(..., compact_legal=True)`（自己対局・入玉ボーナスなし・truth なし）と**ビット単位で同じ batch** を返す。
+                  king_escape=False, truth=False):
+    """`collect(..., compact_legal=True)`（自己対局・入玉ボーナスなし）と**ビット単位で同じ batch** を返す。
 
     数式と乱数の消費の順は同じで、CPU の仕事だけを減らす（2026-10-24 の計測で、768局の収集の CPU 時間の半分が
     終局した局まで観測する `observe`、15% が行の2回目の抜き出し・fp16 化・2次元の np.nonzero だった）:
@@ -1550,6 +1550,7 @@ def _collect_fast(env, net, device, max_steps, generator, rust, extras=False, sh
     obs_l, cols_l, cnt_l, act_l, mu_l, t_l, b_l = [], [], [], [], [], [], []
     mc_l = []  # move_class
     ke_l, kp_l = [], []  # king_escape
+    tr_l = []  # truth
     v_l, lp_l = [], []
     valid = torch.zeros(max_steps, B, dtype=torch.bool)
     player = torch.zeros(max_steps, B, dtype=torch.long)
@@ -1605,6 +1606,8 @@ def _collect_fast(env, net, device, max_steps, generator, rust, extras=False, sh
         if king_escape:
             ke_l.append(torch.from_numpy(env.king_escape()[idx]))  # step の前（指す前の局面のラベル）
             kp_l.append(torch.from_numpy(env.plies()[idx]))
+        if truth:
+            tr_l.append(torch.from_numpy(env.truth()[idx]))  # step の前（この手番の局面のラベル）
         rew, done = env.step(actions)
         outcome[done] = rew[done]
         if shape_run is not None:
@@ -1627,6 +1630,7 @@ def _collect_fast(env, net, device, max_steps, generator, rust, extras=False, sh
         **({"shape_run": shape_run} if shape_run is not None else {}),
         **({"move_class": torch.cat(mc_l)} if move_class else {}),
         **({"king_escape": torch.cat(ke_l), "escape_ply": torch.cat(kp_l)} if king_escape else {}),
+        **({"truth": torch.cat(tr_l)} if truth else {}),
         "legal_cols": torch.cat(cols_l), "legal_counts": torch.cat(cnt_l),
         "obs": torch.cat(obs_l), "action": torch.cat(act_l),
         "mu_a": torch.cat(mu_l), "t": torch.cat(t_l), "b": torch.cat(b_l),

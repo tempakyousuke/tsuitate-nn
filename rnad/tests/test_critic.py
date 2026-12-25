@@ -9,7 +9,7 @@
 - 同じ batch で繰り返すと critic の予測が当たるようになる。育ったネットから始めた最初の critic の価値は、そのネットの価値と同じ
 - 2更新 → 保存 → 読み込み → 2更新 が、4更新を続けたものと一致する。書き出すネットの形は変わらない
 - critic_adv auto は、critic の予測が価値の頭を超えるまで方策のネットに何も入れず、超えたら切り替わって戻らない
-- train_rnad.py: --critic truth / obs で序盤の強制・報酬の整形と一緒に回る。使えない組み合わせは起動時に止まる
+- train_rnad.py: --critic truth / obs で序盤の強制・報酬の整形と一緒に回り、--fast-collect・--device-batch・--pipeline とも使える
 """
 
 import argparse
@@ -44,6 +44,20 @@ def batch(truth, seed=7):
     env = tsuitate_rl.VecEnv(8, seed=seed, auto_reset=False, planes=91)
     return collect(env, net(), DEV, generator=torch.Generator().manual_seed(seed), compact_legal=True, actor_extras=True,
                    truth=truth)
+
+
+def check_fast_collect():
+    """速い収集でも、真実を含む batch がビット単位で同じ"""
+    def one(fast):
+        env = tsuitate_rl.VecEnv(8, seed=7, auto_reset=False, planes=91)
+        return collect(env, net(), DEV, generator=torch.Generator().manual_seed(7), compact_legal=True, actor_extras=True,
+                       truth=True, fast=fast)
+    ref = one("")
+    for fast in ("py", "rust"):
+        b = one(fast)
+        assert set(b) == set(ref) and b["truth"].dtype == ref["truth"].dtype
+        for k in ("truth", "obs", "action", "mu_logp"):
+            assert torch.equal(b[k], ref[k]), (fast, k)
 
 
 def learner(critic="", **kw):
@@ -195,9 +209,13 @@ def check_train():
         rows = [json.loads(x) for x in open(d / "full" / "log.jsonl")]
         rows = [r for r in rows if "critic_mse" in r]
         assert len(rows) == 4 and all(r["critic_adv"] == 0.0 and r["distill_w"] == 0.1 for r in rows)
-        for bad in (["--critic", "truth", "--fast-collect", "py"], ["--critic", "truth", "--pipeline"]):
-            p = run_train(d / "bad", *bad)
-            assert p.returncode != 0 and "--critic truth" in p.stderr, p.stderr[-500:]
+        # 速い収集・重ねた収集・観測を1回だけ送る更新とも一緒に回り、速い収集と device_batch は結果を変えない
+        plain = run_train(d / "plain", *game, "--critic", "truth")
+        fast = run_train(d / "fast", *game, "--critic", "truth", "--fast-collect", "rust", "--device-batch")
+        pipe = run_train(d / "pipe", *full, "--fast-collect", "rust", "--device-batch", "--pipeline")
+        for p in (plain, fast, pipe):
+            assert p.returncode == 0, p.stderr[-2000:]
+        assert (d / "plain" / "current_2.bin").read_bytes() == (d / "fast" / "current_2.bin").read_bytes()
 
 
 CHECKS = {k[6:]: f for k, f in list(globals().items()) if k.startswith("check_")}

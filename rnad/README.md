@@ -249,7 +249,7 @@ R-NaD の checkpoint から続ける（net ← 現在のネット、ターゲッ
   自分の価値で作った TD(λ) へ全行で学ぶ（学習率・歩数・周回・クリップは方策と同じ）。**変わるのは A だけ**: 方策のネットの入力・
   損失・価値の頭の学び方は従来と同じで、書き出す重みにも入らない（Rust の推論・凍結版は不変）。ログに `critic_mse` と `own_mse`
   （学習に使う前の critic / 方策のネットの価値の頭の、報酬の合計への二乗誤差）・`loss_critic`・`critic_sec` が出る。
-  `truth` は `--fast-collect`・`--pipeline` とは使えない。小さい規模の A/B は `input_ab.py` の腕 `v11` / `v11obs` / `v11truth`。
+  `--fast-collect`・`--device-batch`・`--pipeline` とも使える（2026-12-26〜）。小さい規模の A/B は `input_ab.py` の腕 `v11` / `v11obs` / `v11truth`。
   育ったネットを固定して critic だけを学習した見切り（`truth_critic.py`、2026-12-23）では、二乗誤差は 0.022 しか下がらず勾配の
   雑音も減らなかった。この引数は「ゼロから一緒に育てたらどうか」を見るためのもの（`tests/test_critic.py`）
   - `--critic-adv auto`: critic の予測が方策のネットの価値の頭を超えるまでは**横で学ばせるだけ**にし（A は価値の頭）、超えたら切り替える

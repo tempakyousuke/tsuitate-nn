@@ -57,6 +57,7 @@ def extra_planes(arm, planes):
 
 def critic_input(batch, rows, arm, device):
     """(観測, 足す入力)。向きはどちらもその行の手番側。full は `batch["opp_row"]`（相手の直近の行、無ければ −1）も使う"""
+    rows = rows.to(batch["obs"].device)  # 観測をデバイスに置いてある（MMDLearner の device_batch）なら添字も送る
     obs = batch["obs"][rows].to(device).float()
     if arm == "obs":
         return obs, None
