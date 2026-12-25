@@ -6,7 +6,7 @@
 - 自己対局の VecEnv・複数の env をつないだ MultiEnv・評価モード（相手は Rust の戦略）の env で、全キーがビット単位で一致
   （観測は fp16 のビット、合法手の添字・個数、行動、μ、時刻・局、valid・player・reward、入玉・前進・勝敗）
 - Rust 側の fp16 への丸め（`f32_to_f16_bits`）が numpy の float16 と全部一致（境界・非正規化数・あふれ・NaN・乱数）
-- 対象外の設定（相手のネット・入玉ボーナス・truth・密なマスク）は止める
+- 対象外の設定（相手のネット・入玉ボーナス・密なマスク）は止める
 """
 
 import pathlib
@@ -92,7 +92,7 @@ def check_f16_bits():
 def check_rejects():
     net = PolicyValueNet(8, 1).eval()
     env = tsuitate_rl.VecEnv(2, seed=0, auto_reset=False)
-    for kw in ({"compact_legal": False}, {"compact_legal": True, "truth": True},
+    for kw in ({"compact_legal": False},
                {"compact_legal": True, "nyugyoku_lambda": 1.0},
                {"compact_legal": True, "opponents": [None, ("x", 0)], "opp_nets": {}},
                {"compact_legal": True, "fast": "gpu"}):

@@ -215,6 +215,10 @@ def check_algo_args(ap, args):
             raise SystemExit("--aux-class は --algo mmd のときだけ使う（R-NaD の学習器には付けていない）")
         if args.aux_escape > 0:
             raise SystemExit("--aux-escape は --algo mmd のときだけ使う（R-NaD の学習器には付けていない）")
+        if args.critic:
+            raise SystemExit("--critic は --algo mmd のときだけ使う（R-NaD の学習器には付けていない）")
+        if args.critic_adv:
+            raise SystemExit("--critic-adv は --critic と一緒に使う（--algo mmd）")
         given = distill_flags_given(args)
         if given:
             raise SystemExit(f"{' '.join(given)} は --algo mmd のときだけ使う（R-NaD の学習器には付けていない）")
@@ -246,6 +250,7 @@ def check_algo_args(ap, args):
             max_grad_norm=args.mmd_max_grad_norm, adam_b1=args.mmd_adam_b1, value_warmup=args.mmd_value_warmup,
             adv_norm=args.mmd_adv_norm, aux_class=(args.aux_class if args.aux_class > 0 else None),
             aux_escape=(args.aux_escape if args.aux_escape > 0 else None),
+            critic=(args.critic or None), critic_adv=args.critic_adv,
             **distill_overrides(args),
             target_avg=args.target_avg)
     except ValueError as e:
@@ -328,11 +333,17 @@ def main() -> None:
                     help="真実の盤面を予測する補助ヘッドの損失の重み（0 = 使わない。報酬・方策の目的は変えない）")
     ap.add_argument("--aux-class", type=float, default=0.0,
                     help="（--algo mmd）手の区分ごとの期待値を予測する補助ヘッドの損失の重み（0 = 使わない。報酬・方策の"
-                         "目的は変えない。区分は tsuitate-bot の rl::move_class。--fast-collect / --pipeline とは使えない）")
+                         "目的は変えない。区分は tsuitate-bot の rl::move_class）")
     ap.add_argument("--aux-escape", type=float, nargs="?", const=AUX_ESCAPE_DEFAULT, default=0.0, metavar="W",
                     help="（--algo mmd）自玉の逃げ場（玉の周り8マスのそれぞれへ真実の盤面で動けるか）を当てる補助ヘッドの"
                          f"損失の重み（0 = 使わない。値を省くと {AUX_ESCAPE_DEFAULT}。報酬・方策の目的は変えない。"
                          "ラベルは tsuitate-bot の VecEnv.king_escape）")
+    ap.add_argument("--critic", choices=["obs", "truth"], default="",
+                    help="（--algo mmd）A を計算する価値を、方策とは別の価値ネットから取る（学習のときだけ使う。書き出す重みには"
+                         "入らない）。obs = 観測だけ（対照）/ truth = 観測 ＋ 真実の相手駒")
+    ap.add_argument("--critic-adv", choices=["always", "auto"], default=None,
+                    help="（--critic と一緒に）A に critic を使い始める時期。always = 最初から（既定）/ auto = 予測の誤差が方策の"
+                         "ネットの価値の頭より小さくなるまでは横で学ばせるだけ（--distill-teacher と一緒に使うとき用）")
     dg = ap.add_argument_group("オンポリシー蒸留（--algo mmd のときだけ。rnad/README.md）")
     dg.add_argument("--distill-teacher", default="",
                     help="教師のネット: 凍結版の名前（rl_*。--frozen-models/<名前>.bin）・書き出した重み（.bin）・checkpoint"
@@ -1006,7 +1017,7 @@ def main() -> None:
                      if n_self else None), device,
             seed=args.seed * 1_000_003 + 17 + learner.step_count, compact_legal=args.compact_legal,
             fast=args.fast_collect, actor_extras=args.algo == "mmd", shaping=shape, watch_signals=watch_signals,
-            move_class=args.aux_class > 0, king_escape=args.aux_escape > 0)
+            move_class=args.aux_class > 0, king_escape=args.aux_escape > 0, truth=args.critic == "truth")
 
         def pipe_shape_mult(step):
             """step で使う batch の整形の倍率（--pipeline なしと同じく「その batch を使う step」で決める）"""
@@ -1198,7 +1209,7 @@ def main() -> None:
                             nyugyoku_win_only=args.nyugyoku_cond == "win",
                             opponents=(None if league_games is None else [None] * n_self + league_games),
                             opp_nets=(opp_nets if league_games is not None else None),
-                            truth=cfg.aux_truth > 0, move_class=args.aux_class > 0, king_escape=args.aux_escape > 0,
+                            truth=cfg.aux_truth > 0 or args.critic == "truth", move_class=args.aux_class > 0, king_escape=args.aux_escape > 0,
                             compact_legal=args.compact_legal, fast=args.fast_collect,
                             actor_extras=args.algo == "mmd", shaping=shape, shape_mult=shape_mult,
                             watch_signals=watch_signals,

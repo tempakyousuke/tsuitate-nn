@@ -32,6 +32,7 @@
 （合法手に一様）は、ついたて将棋の合法手では質量の 39% を打ちに置き、強い方策を打ちの側へ引き戻す
 """
 
+import contextlib
 import copy
 import math
 import time
@@ -41,6 +42,7 @@ import numpy as np
 import torch
 
 import rnad as R
+from critic import Critic, critic_input, values as critic_values
 from rnad import _pack_csr, forward, legal_log_policy, rng_state, set_rng_state, v_trace_scalars
 
 
@@ -145,12 +147,24 @@ class MMDConfig:
     distill_decay: tuple = (0, 0)
     # 教師の重みの sha256（先頭16桁）。再開で別の教師を黙って使わないための印（train_rnad.py が入れる）
     distill_teacher: str = ""
+    # A を計算する価値を、方策とは別のネット（`critic.Critic`、方策のネットと同じ大きさ）から取る: "" = 使わない（従来と同じ。
+    # 方策と幹を共有する価値の頭）/ "obs" = 観測だけ（別に持つこと自体の効きを分ける対照）/ "truth" = 観測 ＋ 真実の相手駒
+    # （`collect(truth=True)` が要る）。critic は毎更新、自分の価値で作った TD(λ) へ全行で学ぶ（学習率・歩数・周回・クリップは方策と
+    # 同じ）。方策のネットの価値の頭は従来どおり自分の TD(λ) で学ぶ（書き出し・本番の推論が使う）ので、変わるのは A だけ
+    critic: str = ""
+    # critic の価値をいつから A に使うか: "always" = 最初から / "auto" = 予測が方策のネットの価値の頭を超えるまでは横で学ばせるだけ
+    # （A は価値の頭）。直近 CRITIC_AUTO_WINDOW 更新の二乗誤差の差（own_mse − critic_mse）の平均が標準誤差の2倍を超えたら
+    # 切り替え、以後は戻さない。オンポリシー蒸留と一緒に使うとき用（価値の頭は教師の価値も教わるので、始めは critic より早く育つ）
+    critic_adv: str = "always"
 
 
 # 玉の逃げ場の補助ヘッドの手数帯別の集計の区切り（受理手の数。ログの `acc_escape_p<下限>` / `escape_pos_p<下限>`）。
 # 学習には効かない（記録だけ）
 ESCAPE_PLY_BANDS = (0, 30, 60, 90)
 
+
+CRITICS = ("", "obs", "truth")
+CRITIC_AUTO_WINDOW = 200
 
 PRESETS = {
     "tsuitate": {},
@@ -266,6 +280,12 @@ def parse_config(cfg: MMDConfig) -> dict:
         raise ValueError("distill・distill_vf は 0 以上")
     if not 0.0 < cfg.distill_rows <= 1.0:
         raise ValueError("distill_rows は 0 < 割合 ≤ 1")
+    if cfg.critic not in CRITICS:
+        raise ValueError(f"critic {cfg.critic}（空 = 使わない / {' / '.join(CRITICS[1:])}）")
+    if cfg.critic_adv not in ("always", "auto"):
+        raise ValueError(f"critic_adv {cfg.critic_adv}（always / auto）")
+    if cfg.critic_adv != "always" and not cfg.critic:
+        raise ValueError("critic_adv auto は critic と一緒に使う")
     if len(cfg.distill_decay) != 2:
         raise ValueError("distill_decay は (始め, 終わり) の2つ")
     d0, d1 = cfg.distill_decay
@@ -538,6 +558,13 @@ class MMDLearner:
         self.aux_opt = None
         self.aux_esc = None
         self.aux_esc_opt = None
+        # 方策とは別の価値ネット（cfg.critic。最初の更新で作る）。行の並べ替えの乱数は分ける（方策の側の乱数の消費は使わない run と同じ）
+        self.critic = None
+        self.critic_opt = None
+        self.critic_gen = torch.Generator()
+        self.critic_gen.manual_seed(seed + 0x5EED)
+        self.critic_gap = []     # critic_adv auto: 直近の own_mse − critic_mse
+        self.critic_on = False   # critic_adv auto: A を critic に切り替えたか（戻さない）
         # オンポリシー蒸留の教師（`set_teacher`。checkpoint には入れない = 再開ごとにファイルから読む）と、蒸留を始めた更新回数
         # （None = mmd_t0。途中の再開で蒸留を入れたときだけその時点の値を持つ）
         self.teacher = None
@@ -589,6 +616,58 @@ class MMDLearner:
                 self.aux_esc = KingEscapeHead(self.net.config["channels"]).to(self.device).eval()
             self.aux_esc_opt = torch.optim.Adam(self.aux_esc.parameters(), lr=self.cfg.lr[0],
                                                 betas=(self.cfg.adam_b1, 0.999), eps=1e-8)
+
+    def _ensure_critic(self):
+        """critic を今のネットの写しから作る。ゼロから始めた run（step 0）では真実の入力も普通の初期値から、育ったネットから
+        始めた run では 0 から（最初の価値を今の価値の頭と同じにする）"""
+        if self.critic is None:
+            with torch.random.fork_rng(devices=[]):  # 乱数を消費しない（`_ensure_aux` と同じ）
+                self.critic = Critic(self.net, self.cfg.critic, "random" if self.step_count == 0 and not self.init_from else "zero")
+            self.critic.to(self.device).eval()
+            self.critic_opt = torch.optim.Adam(self.critic.trainable(), lr=self.cfg.lr[0],
+                                               betas=(self.cfg.adam_b1, 0.999), eps=1e-8)
+
+    def _critic_for_adv(self, gap):
+        """この更新の A に critic の価値を使うか（`MMDConfig.critic_adv`）。gap = この batch の own_mse − critic_mse"""
+        if self.cfg.critic_adv == "always":
+            return True
+        if not self.critic_on:
+            self.critic_gap = (self.critic_gap + [gap])[-CRITIC_AUTO_WINDOW:]
+            if len(self.critic_gap) == CRITIC_AUTO_WINDOW:
+                x = torch.tensor(self.critic_gap, dtype=torch.float64)
+                if float(x.mean()) > 2 * float(x.std()) / math.sqrt(len(x)):
+                    self.critic_on = True
+                    print(f"  step {self.step_count}: critic の予測が価値の頭を超えたので、A を critic に切り替える"
+                          f"（直近 {len(x)} 更新の二乗誤差の差 {float(x.mean()):.4f}）", flush=True)
+        return self.critic_on
+
+    def _critic_autocast(self):
+        return torch.autocast("cuda", dtype=R._AMP_DTYPE) if R._AMP_DTYPE is not None else contextlib.nullcontext()
+
+    def _train_critic(self, batch, target, lr):
+        """critic を全行で `steps × epochs` 歩進める。損失（各歩の前の値）の平均を返す"""
+        cfg, dev = self.cfg, self.device
+        for g in self.critic_opt.param_groups:
+            g["lr"] = lr
+        params = self.critic.trainable()
+        target = target.to(dev)
+        losses = []
+        for _ in range(cfg.epochs):
+            for mb in torch.tensor_split(torch.randperm(len(target), generator=self.critic_gen), cfg.steps):
+                if len(mb) == 0:
+                    continue
+                self.critic_opt.zero_grad(set_to_none=True)
+                tot = torch.zeros((), device=dev)
+                for rows in torch.split(mb, cfg.chunk):
+                    with self._critic_autocast():
+                        v = self.critic(*critic_input(batch, rows, cfg.critic, dev))
+                    loss = cfg.vf * ((v.float() - target[rows.to(dev)]) ** 2).sum() / len(mb)
+                    loss.backward()
+                    tot += loss.detach()
+                torch.nn.utils.clip_grad_norm_(params, cfg.max_grad_norm if cfg.max_grad_norm > 0 else math.inf)
+                self.critic_opt.step()
+                losses.append(tot)
+        return float(torch.stack(losses).mean()) / cfg.vf if losses and cfg.vf > 0 else 0.0
 
     # ---- 予定
 
@@ -671,9 +750,30 @@ class MMDLearner:
         v_act = batch["v_actor"].float()
         gae_unit = cfg.gae_lambda_unit or cfg.lambda_unit
         g_td = player_lambda_returns(batch, v_act, cfg.td_lambda, cfg.lambda_unit)
-        g_a = (g_td if cfg.gae_lambda == cfg.td_lambda and gae_unit == cfg.lambda_unit
-               else player_lambda_returns(batch, v_act, cfg.gae_lambda, gae_unit))
-        adv = g_a - v_act
+        critic_info = {}
+        if cfg.critic:
+            if cfg.critic == "truth" and "truth" not in batch:
+                raise ValueError("critic truth には collect(..., truth=True) の batch が要る")
+            self._ensure_critic()
+            # device_batch なら観測と真実を1回だけ送る（値は同じ。方策の更新の行を置く前に放す）
+            cb = ({**batch, **{k: batch[k].to(dev) for k in ("obs", "truth") if k in batch}} if self.device_batch else batch)
+            with self._critic_autocast():
+                v_c = critic_values(self.critic, cb, dev, cfg.chunk)
+            g_c = player_lambda_returns(batch, v_c, cfg.td_lambda, cfg.lambda_unit)
+            # 見張り: この batch で学習する前の予測の、報酬の合計（λ 1。価値によらない）に対する二乗誤差。own = 方策のネットの価値の頭
+            mc = player_lambda_returns(batch, v_act, 1.0)
+            critic_info = {"critic_mse": float(((mc - v_c) ** 2).mean()), "own_mse": float(((mc - v_act) ** 2).mean())}
+            v_a = v_c if self._critic_for_adv(critic_info["own_mse"] - critic_info["critic_mse"]) else v_act
+            critic_info["critic_adv"] = float(v_a is v_c)
+            adv = player_lambda_returns(batch, v_a, cfg.gae_lambda, gae_unit) - v_a
+            t_critic = time.time()
+            critic_info["loss_critic"] = self._train_critic(cb, g_c, lr)
+            del cb
+            critic_info["critic_sec"] = time.time() - t_critic
+        else:
+            g_a = (g_td if cfg.gae_lambda == cfg.td_lambda and gae_unit == cfg.lambda_unit
+                   else player_lambda_returns(batch, v_act, cfg.gae_lambda, gae_unit))
+            adv = g_a - v_act
         adv_std = float(adv.std()) if n > 1 else 0.0
         if cfg.adv_norm > 0:
             adv = adv / max(adv_std, cfg.adv_norm)
@@ -754,7 +854,7 @@ class MMDLearner:
                "temperature": temp, "lr_sched": lr, "value_only": value_only,
                "rows_kept": int(keep_p.sum()), "rows_val": int(keep_v.sum()), "rows_union": len(st.U),
                "keep_rate": float(keep_p.float().mean()), "w_max": float(wp.max()) if n else 0.0,
-               "prox_is_capped": capped, "adv_std_raw": adv_std, **sel_info}
+               "prox_is_capped": capped, "adv_std_raw": adv_std, **sel_info, **critic_info}
         if cfg.distill > 0:
             out["distill_w"] = w_d
         if step_stats:
@@ -1009,6 +1109,9 @@ class MMDLearner:
                 **({"aux": self.aux.state_dict(), "aux_opt": self.aux_opt.state_dict()} if self.aux is not None else {}),
                 **({"aux_esc": self.aux_esc.state_dict(), "aux_esc_opt": self.aux_esc_opt.state_dict()}
                    if self.aux_esc is not None else {}),
+                **({"critic": self.critic.state_dict(), "critic_opt": self.critic_opt.state_dict(),
+                    "critic_gen": self.critic_gen.get_state(), "critic_gap": list(self.critic_gap),
+                    "critic_on": self.critic_on} if self.critic is not None else {}),
                 **({"init_from": self.init_from} if self.init_from else {}),
                 **({"distill_t0": self.distill_t0} if self.distill_t0 is not None else {})}
 
@@ -1036,6 +1139,13 @@ class MMDLearner:
             self._ensure_aux_esc()
             self.aux_esc.load_state_dict(d["aux_esc"])
             self.aux_esc_opt.load_state_dict(d["aux_esc_opt"])
+        if "critic" in d and self.cfg.critic:  # apply_cfg で外した run の続きでは捨てる
+            self._ensure_critic()
+            self.critic.load_state_dict(d["critic"])
+            self.critic_opt.load_state_dict(d["critic_opt"])
+            self.critic_gen.set_state(d["critic_gen"].cpu())
+            self.critic_gap = list(d.get("critic_gap", []))
+            self.critic_on = bool(d.get("critic_on", False))
 
     def reset_optimizer_state(self):
         self.opt.state.clear()
@@ -1043,9 +1153,12 @@ class MMDLearner:
             self.aux_opt.state.clear()
         if self.aux_esc_opt is not None:
             self.aux_esc_opt.state.clear()
+        if self.critic_opt is not None:
+            self.critic_opt.state.clear()
 
     def reseed(self, seed):
         self.gen.manual_seed(seed)
+        self.critic_gen.manual_seed(seed + 0x5EED)
 
     def apply_cfg(self, cfg: MMDConfig, old=None):
         """設定を差し替える（再開時に明示的に上書きするとき）。学習率は毎更新で予定から入れ直す。
@@ -1064,6 +1177,8 @@ class MMDLearner:
 
         if is_init(cfg.magnet) and not is_init(prev["magnet"]) and self.step_count > self.mmd_t0:
             raise ValueError("MMD の途中から mix:init の磁石には切り替えられない（始めたときの写しが残っているとは限らない）")
+        if cfg.critic and prev.get("critic", "") and cfg.critic != prev["critic"]:
+            raise ValueError(f"critic は途中で {prev['critic']} から {cfg.critic} へ替えられない（入力の形が違う）")
         if cfg.magnet_avg > 0 and not prev["magnet_avg"] > 0:
             self.magnet_net.load_state_dict(self.target.state_dict())
         if cfg.distill > 0 and not prev.get("distill", 0.0) > 0:
@@ -1077,7 +1192,7 @@ class MMDLearner:
         self.cfg = cfg
         # 補助ヘッドの optimizer も同じ β₁ にする（checkpoint から読んだものは古い β₁ を持っている。
         # まだ作っていないものは作るときに self.cfg から取る）
-        for opt in (self.opt, self.aux_opt, self.aux_esc_opt):
+        for opt in (self.opt, self.aux_opt, self.aux_esc_opt, self.critic_opt):
             if opt is not None:
                 for g in opt.param_groups:
                     g["betas"] = (cfg.adam_b1, g["betas"][1])
