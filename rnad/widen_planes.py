@@ -51,7 +51,9 @@ EXTRA_FLAGS = {"opp_hand_planes": "opp_hand", "opp_foul_planes": "opp_fouls", "k
                "checker_memo8_planes": "checker_memo8", "king_tight6_planes": "king_tight6",
                "hand_total_planes": "hand_total", "king_free_planes": "king_free",
                "opp_seq_planes": "opp_seq", "king_tight9_planes": "king_tight9",
-               "move_foul_planes": "move_fouls", "carried_block_planes": "carried_block"}
+               "move_foul_planes": "move_fouls", "carried_block_planes": "carried_block",
+               "empty_fresh_planes": "empty_fresh", "seen_fresh_planes": "seen_fresh",
+               "check_resolve_planes": "check_resolve"}
 # エラーメッセージに出すフラグの一覧
 EXTRA_FLAG_NAMES = " / ".join("--" + f.replace("_", "-") for f in EXTRA_FLAGS)
 
@@ -138,6 +140,14 @@ def add_extra_flags(ap: argparse.ArgumentParser) -> None:
                          "[向き8つの鮮度, 向き8つの距離 ÷ 8, 桂の2方向の鮮度]。反則した駒が動いた・取られたら消す）を入力に使う")
     ap.add_argument("--carried-block-planes", action="store_true",
                     help="v11: 持ち越した遮り（1枚。原因が間の駒に絞れた飛び駒の反則の間のマスに 1/マス数 × 鮮度）を入力に使う")
+    ap.add_argument("--empty-fresh-planes", action="store_true",
+                    help="v11: 空と確かめたマスの鮮度（1枚。自駒がいた・通り抜けた・着地したマスに 0.95^手数）を入力に使う")
+    ap.add_argument("--seen-fresh-planes", action="store_true",
+                    help="v11: 相手の駒を最後に見たマスの鮮度（1枚。自駒を取られたマスと、反則から相手の駒がいると確定した"
+                         "マスに 0.95^手数）を入力に使う")
+    ap.add_argument("--check-resolve-planes", action="store_true",
+                    help="v11: 王手が消える見込み（2枚。王手中だけ、玉以外の駒がそのマスへ行けば王手が消える割合 / 王手駒の"
+                         "候補が隣か桂の位置にある割合）を入力に使う")
     ap.add_argument("--king-line-planes", action="store_true",
                     help="v6: 自玉の筋（2枚。8方向に最初の自駒の手前までのマス / その最初の自駒で、先に自駒でないマスが"
                          "続くもの = ピンされうる駒）を入力に使う")

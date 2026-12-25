@@ -55,7 +55,8 @@ def check_arms():
     assert flags["v8"] - flags["v7"] == {"--drop-foul-planes", "--king-tight4-planes", "--home-knight-planes", "--opp-board-planes"} and flags["v7"] < flags["v8"]
     assert flags["v9"] - flags["v8"] == {"--checkers8-planes", "--checker-memo8-planes", "--king-tight6-planes", "--hand-total-planes"} and flags["v8"] < flags["v9"]
     assert flags["v10"] - flags["v9"] == {"--king-free-planes", "--opp-seq-planes", "--king-tight9-planes"} and flags["v9"] < flags["v10"]
-    assert flags["v11"] - flags["v10"] == {"--move-foul-planes", "--carried-block-planes"} and flags["v10"] < flags["v11"]
+    assert flags["v11"] - flags["v10"] == {"--move-foul-planes", "--carried-block-planes", "--empty-fresh-planes",
+                                              "--seen-fresh-planes", "--check-resolve-planes"} and flags["v10"] < flags["v11"]
     # v11 は今ある組の全部（組を足したら次の版の行を足すか、このテストを直す）
     assert flags["v11"] == known, known - flags["v11"]
 
