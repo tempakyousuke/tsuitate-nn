@@ -8,6 +8,7 @@
 - A は critic の価値から作った GAE で、方策のネットの観測は真実の有無で変わらない
 - 同じ batch で繰り返すと critic の予測が当たるようになる。育ったネットから始めた最初の critic の価値は、そのネットの価値と同じ
 - 2更新 → 保存 → 読み込み → 2更新 が、4更新を続けたものと一致する。書き出すネットの形は変わらない
+- critic_adv auto は、critic の予測が価値の頭を超えるまで方策のネットに何も入れず、超えたら切り替わって戻らない
 - train_rnad.py: --critic truth / obs で序盤の強制・報酬の整形と一緒に回る。使えない組み合わせは起動時に止まる
 """
 
@@ -136,6 +137,34 @@ def check_resume():
         pass
 
 
+def check_auto():
+    """critic_adv auto: 予測が価値の頭を超えるまでは方策のネットが critic なしの run と一致し、超えたら切り替わって戻らない"""
+    x = batch(True)
+    keep = mmd.CRITIC_AUTO_WINDOW
+    mmd.CRITIC_AUTO_WINDOW = 3
+    try:
+        lr = (1e-3, 0, 1e-3, 1e-3)
+        a, b = learner("", lr=lr), learner("truth", critic_adv="auto", lr=lr)
+        for _ in range(2):  # 窓が埋まるまで
+            a.update(x)
+            assert b.update(x)["critic_adv"] == 0.0
+        assert equal(a, b)
+        on = [b.update(x)["critic_adv"] for _ in range(8)]  # 同じ batch なので critic だけが当たるようになる
+        assert on[-1] == 1.0 and on == sorted(on), on
+        c = learner("truth", critic_adv="auto", lr=lr)
+        c.load_state_dict(b.state_dict())
+        assert c.critic_on and c.update(x)["critic_adv"] == 1.0
+        d = learner("truth", critic_adv="auto", lr=lr)  # critic のほうが悪いあいだは切り替わらない
+        assert not any(d._critic_for_adv(g) for g in (-0.1, -0.2, -0.1, 0.05, -0.1))
+    finally:
+        mmd.CRITIC_AUTO_WINDOW = keep
+    try:
+        make_config(critic_adv="auto")
+        raise AssertionError("止まるはず")
+    except ValueError:
+        pass
+
+
 def run_train(out, *extra):
     cmd = [sys.executable, str(TRAIN), "--algo", "mmd", "--init", "none", "--anchor", "none", "--eval-every", "0",
            "--channels", "8", "--blocks", "1", "--batch", "4", "--compact-legal", "--device", "cpu", "--threads", "1",
@@ -157,6 +186,15 @@ def check_train():
             assert ("critic_mse" in rows[-1]) == bool(c)
             sizes[c] = (d / f"r{c}" / "current_2.bin").stat().st_size
         assert len(set(sizes.values())) == 1, sizes
+        # 本線の形: 蒸留・補助ヘッド・切り替えと一緒に回り、保存から続けられる
+        full = ["--open-book", str(BOOK), "--open-p", "1.0", "--critic", "truth", "--critic-adv", "auto", "--aux-class", "0.1",
+                "--aux-escape", "--distill-teacher", str(d / "r" / "current_2.bin"), "--distill", "0.1"]
+        for steps in ("2", "4"):
+            p = run_train(d / "full", *full, "--steps", steps)
+            assert p.returncode == 0, p.stderr[-2000:]
+        rows = [json.loads(x) for x in open(d / "full" / "log.jsonl")]
+        rows = [r for r in rows if "critic_mse" in r]
+        assert len(rows) == 4 and all(r["critic_adv"] == 0.0 and r["distill_w"] == 0.1 for r in rows)
         for bad in (["--critic", "truth", "--fast-collect", "py"], ["--critic", "truth", "--pipeline"]):
             p = run_train(d / "bad", *bad)
             assert p.returncode != 0 and "--critic truth" in p.stderr, p.stderr[-500:]
